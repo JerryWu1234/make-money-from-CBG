@@ -2,6 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import type { SavedRoleRecord } from "../crawler/types";
 import { captureIssues } from "../crawler/capture-readiness";
 import { readValuationFact } from "./valuation-facts";
+import { recommendationsChanged } from "./recommendation-events";
 
 const TABLE = "analysis_school_formula_confirmations";
 const DEFAULT_NOTE =
@@ -110,6 +111,7 @@ export function confirmAscendedSchoolFormula(
     for (const item of confirmations)
       save.run(item.listingKey, JSON.stringify(item.levels), item.note, item.confirmedAt);
     db.exec("COMMIT");
+    recommendationsChanged(db, productKeys);
     return { confirmed: confirmations.length, productKeys: [...productKeys], confirmations };
   } catch (error) {
     db.exec("ROLLBACK");
@@ -118,10 +120,17 @@ export function confirmAscendedSchoolFormula(
 }
 
 /** Old consent stays in its audit row, but cannot authorize changed or incomplete current data. */
-export function loadAscendedSchoolFormulaConfirmations(db: DatabaseSync): Record<string, number[]> {
+export function loadAscendedSchoolFormulaConfirmations(
+  db: DatabaseSync,
+  keys?: readonly string[],
+): Record<string, number[]> {
   if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name=?").get(TABLE)) return {};
   const result: Record<string, number[]> = {};
-  for (const row of db.prepare(`SELECT listing_key,levels_json FROM ${TABLE}`).all()) {
+  const scope = keys ? " WHERE listing_key IN (SELECT value FROM json_each(?))" : "";
+  const rows = db
+    .prepare(`SELECT listing_key,levels_json FROM ${TABLE}${scope}`)
+    .all(...(keys ? [JSON.stringify(keys)] : []));
+  for (const row of rows) {
     const key = String(row.listing_key);
     const saved: unknown = JSON.parse(String(row.levels_json));
     if (

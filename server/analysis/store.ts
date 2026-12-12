@@ -34,6 +34,7 @@ import { captureIssues } from "../crawler/capture-readiness";
 import { isCurrentRoleCapture } from "../crawler/role-identity";
 import { capturedAssetCounts, capturedAssetSummary } from "./asset-counts";
 import { recommendationFor } from "./recommendation";
+import { recommendationsChanged } from "./recommendation-events";
 import { analysisConcurrency, analysisLaneLimits, DEFAULT_ANALYSIS_CONCURRENCY } from "./types";
 import { automaticMarketExpired } from "./market";
 import { trackRecordVersions } from "../record-versions";
@@ -198,6 +199,43 @@ function bodyReviewScope(value: AnalysisProfile, serverId: string, listingKey: s
       "确认具有“靓号特效：土豪金”时加 800 元。",
     ),
   };
+}
+
+export type EmailRankingOptions = {
+  unsentFor: string;
+  keys?: string[];
+  currentProfile?: AnalysisProfile;
+};
+
+function productSelection(options: { runId?: string; summary?: boolean }) {
+  const taskSelection = options.runId
+    ? "t.listing_key=l.key AND t.run_id=?"
+    : `t.id=(
+      SELECT candidate.id FROM analysis_tasks candidate JOIN analysis_runs r ON r.id=candidate.run_id
+      WHERE candidate.listing_key=l.key ORDER BY
+        CASE WHEN candidate.status='completed' AND (${matchingSourceSql.replaceAll("t.", "candidate.")})
+          AND coalesce((${expiredPricingSql.replaceAll("t.", "candidate.")}),0)=0 THEN 0 ELSE 1 END,
+        r.created_at DESC,candidate.ordinal DESC,candidate.id DESC LIMIT 1)`;
+  // Omit evidence before transferring/parsing a summary; detail reads retain the full result.
+  const resultColumn = options.summary
+    ? `json_remove(t.result_json,${["equipment_pricing", "pet_pricing"]
+        .flatMap((key) =>
+          ["items", "queries", "rawResponse", "searchItems", "searchAttempts", "requestText"].map(
+            (field) => `'$.valuation.${key}.${field}'`,
+          ),
+        )
+        .concat(
+          "'$.valuation.pet_pricing.gearPricing'",
+          "'$.valuation.extracted_facts'",
+          "'$.valuation.ai_explanation'",
+          "'$.dimensions.foundation.evidence'",
+          "'$.dimensions.equipment.evidence'",
+          "'$.dimensions.pets.evidence'",
+        )
+        .join(",")})`
+    : "t.result_json";
+  const productColumns = `l.key,l.listing_json,l.collected_at,l.last_seen_at,l.status collection_status,t.id task_id,${resultColumn} result_json,t.error task_error,selected_run.profile_json,${stateSql} state`;
+  return { taskSelection, productColumns, resultColumn };
 }
 
 export class AnalysisStore {
@@ -973,6 +1011,7 @@ export class AnalysisStore {
         validationKey,
       );
     }
+    return completed;
   }
   private rememberCapture(id: string, row: Row, previous?: Row, validationKey?: string) {
     const valuation = previous?.result_json
@@ -1066,6 +1105,7 @@ export class AnalysisStore {
       }
       if (!rows.length && sample) throw new Error("暂无详情完整的商品，请先采集商品详情");
       let inserted = 0;
+      const completed: string[] = [];
       rows.forEach((row, index) => {
         const record: SavedRoleRecord = {
           listing: JSON.parse(String(row.listing_json)),
@@ -1091,7 +1131,10 @@ export class AnalysisStore {
           return;
         }
         inserted++;
-        this.insertTask(id, index, row, record, document, prompt, previous, validationKey, force);
+        if (
+          this.insertTask(id, index, row, record, document, prompt, previous, validationKey, force)
+        )
+          completed.push(record.listing.key);
       });
       if (!inserted) {
         // Reuse an ordinary batch only with the same frozen settings. A trial stays finite;
@@ -1116,6 +1159,7 @@ export class AnalysisStore {
         }
       }
       this.db.exec("COMMIT");
+      recommendationsChanged(this.db, completed);
       return id;
     } catch (error) {
       this.db.exec("ROLLBACK");
@@ -1171,6 +1215,7 @@ export class AnalysisStore {
         .get(id)!.n,
     );
     let added = 0;
+    const completed: string[] = [];
     this.db.exec("BEGIN IMMEDIATE");
     try {
       for (const row of rows) {
@@ -1214,11 +1259,13 @@ export class AnalysisStore {
           this.rememberCapture(id, row, previous, validationKey);
           continue;
         }
-        this.insertTask(id, ordinal++, row, record, document, prompt, previous, validationKey);
+        if (this.insertTask(id, ordinal++, row, record, document, prompt, previous, validationKey))
+          completed.push(record.listing.key);
         added++;
       }
       if (added) this.db.prepare("UPDATE analysis_runs SET updated_at=? WHERE id=?").run(now(), id);
       this.db.exec("COMMIT");
+      recommendationsChanged(this.db, completed);
       return added;
     } catch (error) {
       this.db.exec("ROLLBACK");
@@ -1320,6 +1367,7 @@ export class AnalysisStore {
         return false;
       }
       this.db.exec("COMMIT");
+      recommendationsChanged(this.db, [task.record.listing.key]);
       return true;
     } catch (error) {
       this.db.exec("ROLLBACK");
@@ -1631,6 +1679,7 @@ export class AnalysisStore {
       this.db.exec("ROLLBACK");
       throw error;
     }
+    if (outcome.result) recommendationsChanged(this.db, [task.record.listing.key]);
   }
   retry(runId: string) {
     this.db
@@ -1887,119 +1936,36 @@ export class AnalysisStore {
       }
     }
   }
-  private *overviewSteps(
-    options: {
-      provider?: AiProvider;
-      runId?: string;
-      page?: number;
-      resultsPage?: number;
-      rankingPage?: number;
-      // Internal only. Filter the complete visible ranking before taking a mail batch.
-      unsentFor?: string;
-      currentProfile?: AnalysisProfile;
-      search?: string;
-      filter?: string;
-      summary?: boolean;
-      showViewed?: boolean;
-      includeRanking?: boolean;
-      includeRecords?: boolean;
-      includeResults?: boolean;
-      scope?: import("../crawler/types").SavedListingScope;
-    } = {},
-  ): Generator<void, AnalysisOverview, void> {
-    yield;
-    const ids = this.db
-      .prepare(
-        `SELECT id FROM analysis_runs ${options.provider ? "WHERE provider=?" : ""} ORDER BY created_at DESC LIMIT 30`,
-      )
-      .all(...(options.provider ? [options.provider] : []));
-    const runs = ids.map((row) => this.run(String(row.id), false)!);
-    yield;
-    const activeRun = this.activeRun();
-    const run = options.runId ? this.run(options.runId) : activeRun || runs[0] || null;
-    const sourceValues = options.runId ? [run?.id || ""] : [];
-    const taskSelection = options.runId
-      ? "t.listing_key=l.key AND t.run_id=?"
-      : `t.id=(
-      SELECT candidate.id FROM analysis_tasks candidate JOIN analysis_runs r ON r.id=candidate.run_id
-      WHERE candidate.listing_key=l.key ORDER BY
-        CASE WHEN candidate.status='completed' AND (${matchingSourceSql.replaceAll("t.", "candidate.")})
-          AND coalesce((${expiredPricingSql.replaceAll("t.", "candidate.")}),0)=0 THEN 0 ELSE 1 END,
-        r.created_at DESC,candidate.ordinal DESC,candidate.id DESC LIMIT 1)`;
-    // Omit evidence before transferring/parsing a summary; detail reads retain the full result.
-    const resultColumn = options.summary
-      ? `json_remove(t.result_json,${["equipment_pricing", "pet_pricing"]
-          .flatMap((key) =>
-            ["items", "queries", "rawResponse", "searchItems", "searchAttempts", "requestText"].map(
-              (field) => `'$.valuation.${key}.${field}'`,
-            ),
-          )
-          .concat(
-            "'$.valuation.pet_pricing.gearPricing'",
-            "'$.valuation.extracted_facts'",
-            "'$.valuation.ai_explanation'",
-            "'$.dimensions.foundation.evidence'",
-            "'$.dimensions.equipment.evidence'",
-            "'$.dimensions.pets.evidence'",
-          )
-          .join(",")})`
-      : "t.result_json";
-    const productColumns = `l.key,l.listing_json,l.collected_at,l.last_seen_at,l.status collection_status,t.id task_id,${resultColumn} result_json,t.error task_error,selected_run.profile_json,${stateSql} state`;
-    const scopeCondition =
-      options.scope === "complete"
-        ? " WHERE l.status='complete' AND l.detail_json IS NOT NULL"
-        : options.scope === "tasks"
-          ? " WHERE (l.status!='complete' OR l.detail_json IS NULL)"
-          : "";
-    const source = `SELECT ${productColumns} FROM listings l LEFT JOIN analysis_tasks t ON ${taskSelection} LEFT JOIN analysis_runs selected_run ON selected_run.id=t.run_id${scopeCondition}`;
-    const conditions: string[] = [],
-      values: string[] = [...sourceValues];
-    if (options.search?.trim()) {
-      conditions.push("instr(lower(listing_json),lower(?))>0");
-      values.push(options.search.trim().slice(0, 200));
-    }
-    if (options.filter && options.filter !== "all") {
-      conditions.push("state=?");
-      values.push(options.filter);
-    }
-    const query = `WITH products AS (${source}) SELECT * FROM products${conditions.length ? ` WHERE ${conditions.join(" AND ")}` : ""}`;
-    // Default counts and page selection must not replay every historical task/source.
-    const stateFiltered = !!options.filter && options.filter !== "all";
-    const listingSearch = options.search?.trim()
-      ? `${scopeCondition ? " AND" : " WHERE"} instr(lower(l.listing_json),lower(?))>0`
-      : "";
-    const listingValues = options.search?.trim() ? [options.search.trim().slice(0, 200)] : [];
-    const listingSource = `FROM listings l${scopeCondition}${listingSearch}`;
-    const total = Number(
-      stateFiltered
-        ? this.db.prepare(`SELECT count(*) n FROM (${query})`).get(...values)!.n
-        : this.db.prepare(`SELECT count(*) n ${listingSource}`).get(...listingValues)!.n,
+  // Mail needs the same eligibility and revalidation as the UI, without run history,
+  // record/result counts or pagination queries across unrelated listings.
+  async emailRanking(options: EmailRankingOptions, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    const { taskSelection, productColumns } = productSelection({ summary: true });
+    const steps = this.rankingSteps(
+      { summary: true, currentProfile: options.currentProfile },
+      [],
+      taskSelection,
+      productColumns,
+      options,
     );
-    const totalPages = Math.max(1, Math.ceil(total / 20));
-    const page = Math.max(1, Math.min(totalPages, Math.trunc(options.page || 1)));
-    let records: AnalysisItem[] = [];
-    if (options.includeRecords !== false) {
-      const pageKeys = stateFiltered
-        ? undefined
-        : this.db
-            .prepare(`SELECT l.key ${listingSource} ORDER BY l.key ASC LIMIT 20 OFFSET ?`)
-            .all(...listingValues, (page - 1) * 20)
-            .map((row) => row.key);
-      const recordQuery = pageKeys
-        ? `WITH products AS (${source}${scopeCondition ? " AND" : " WHERE"} l.key IN (${pageKeys.map(() => "?").join(",") || "NULL"})) SELECT * FROM products${conditions.length ? ` WHERE ${conditions.join(" AND ")}` : ""} ORDER BY key ASC`
-        : `${query} ORDER BY key ASC LIMIT 20 OFFSET ?`;
-      records = this.db
-        .prepare(recordQuery)
-        .all(
-          ...(pageKeys
-            ? [...sourceValues, ...pageKeys, ...listingValues]
-            : [...values, (page - 1) * 20]),
-        )
-        .map((row) => this.item(row, options.currentProfile, options.summary));
+    let step = steps.next();
+    while (!step.done) {
+      await yieldThread();
+      signal?.throwIfAborted();
+      step = steps.next();
     }
-    yield;
-    let currentRanking: AnalysisItem[] = [],
-      currentManual: AnalysisItem[] = [],
+    return step.value;
+  }
+
+  private *rankingSteps(
+    options: NonNullable<Parameters<AnalysisStore["overviewSteps"]>[0]>,
+    sourceValues: string[],
+    taskSelection: string,
+    productColumns: string,
+    mail?: EmailRankingOptions,
+  ) {
+    const currentRanking: AnalysisItem[] = [];
+    let currentManual: AnalysisItem[] = [],
       rankingPagination: AnalysisOverview["rankingPagination"];
     if (options.includeRanking !== false) {
       const ranking: {
@@ -2021,14 +1987,26 @@ export class AnalysisStore {
         );
       // Materialize only keys before yielding: never leave a SQLite iterator open
       // while collection can update the same connection's tables.
+      const scope = mail?.keys ? "AND l.key IN (SELECT value FROM json_each(?))" : "";
+      const unsent = mail
+        ? `AND views.viewed_at IS NULL AND NOT EXISTS (
+        SELECT 1 FROM recommendation_email_sent sent
+        WHERE sent.recipient_hash=? AND sent.listing_key=l.key)`
+        : "";
       const rankedRows = this.db
         .prepare(
-          `SELECT l.key,t.id task_id,views.viewed_at FROM listings l LEFT JOIN analysis_tasks t ON ${taskSelection} LEFT JOIN recommendation_views views ON views.listing_key=l.key WHERE (${stateSql})='completed' AND json_type(t.result_json,'$.valuation.bare_role_value') IN ('integer','real') ORDER BY coalesce(json_extract(t.result_json,'$.valuation.price_difference_ratio'),json_extract(t.result_json,'$.valuation.margin_of_safety')) DESC,json_extract(t.result_json,'$.score') DESC,l.key ASC`,
+          `SELECT l.key,t.id task_id,views.viewed_at FROM listings l LEFT JOIN analysis_tasks t ON ${taskSelection} LEFT JOIN recommendation_views views ON views.listing_key=l.key WHERE (${stateSql})='completed' ${scope} ${unsent} AND json_type(t.result_json,'$.valuation.bare_role_value') IN ('integer','real') ORDER BY coalesce(json_extract(t.result_json,'$.valuation.price_difference_ratio'),json_extract(t.result_json,'$.valuation.margin_of_safety')) DESC,json_extract(t.result_json,'$.score') DESC,l.key ASC`,
         )
-        .all(...sourceValues);
-      const candidateKeys = new Set(rankedRows.map((row) => String(row.key)));
-      for (const key of this.recommendationCache.keys())
-        if (!candidateKeys.has(key)) this.recommendationCache.delete(key);
+        .all(
+          ...sourceValues,
+          ...(mail?.keys ? [JSON.stringify(mail.keys)] : []),
+          ...(mail ? [mail.unsentFor] : []),
+        );
+      if (!mail) {
+        const candidateKeys = new Set(rankedRows.map((row) => String(row.key)));
+        for (const key of this.recommendationCache.keys())
+          if (!candidateKeys.has(key)) this.recommendationCache.delete(key);
+      }
       yield;
       const revisions = "lv.revision listing_revision,tv.revision task_revision";
       // Sorting carries keys only. Batch small version identities afterwards instead
@@ -2119,6 +2097,7 @@ export class AnalysisStore {
         if (status === "recommended") {
           ranking.push({ key, taskId: candidate.task_id, signature: fingerprint, cached });
         } else if (
+          !mail &&
           status === "manual" &&
           (options.showViewed || !row.viewed_at) &&
           manualReview.length < 10
@@ -2157,17 +2136,8 @@ export class AnalysisStore {
         if (row.viewed_at) hiddenTotal++;
         return options.showViewed || !row.viewed_at;
       });
-      const sent = options.unsentFor
-        ? new Set(
-            this.db
-              .prepare("SELECT listing_key FROM recommendation_email_sent WHERE recipient_hash=?")
-              .all(options.unsentFor)
-              .map((row) => row.listing_key),
-          )
-        : null;
-      const visible = sent ? validRanking.filter(({ key }) => !sent.has(key)) : validRanking;
-      const pageSize = sent ? 50 : 20;
-      const rankingTotal = visible.length;
+      const pageSize = mail ? 50 : 20;
+      const rankingTotal = validRanking.length;
       const rankingTotalPages = Math.max(1, Math.ceil(rankingTotal / pageSize));
       const requestedPage = Number.isFinite(options.rankingPage)
         ? Math.trunc(options.rankingPage!)
@@ -2180,7 +2150,10 @@ export class AnalysisStore {
         eligibleTotal,
         hiddenTotal,
       };
-      for (const entry of visible.slice((rankingPage - 1) * pageSize, rankingPage * pageSize)) {
+      for (const entry of validRanking.slice(
+        (rankingPage - 1) * pageSize,
+        rankingPage * pageSize,
+      )) {
         const row = rankedProduct.get(entry.key, entry.taskId, ...sourceValues);
         const { cached } = entry;
         if (!row || row.state !== "completed" || signature(row) !== entry.signature) continue;
@@ -2197,6 +2170,97 @@ export class AnalysisStore {
         currentRanking.push(item);
       }
     }
+    return {
+      ranking: currentRanking,
+      ...(rankingPagination ? { rankingPagination } : {}),
+      manualReview: currentManual,
+    };
+  }
+
+  private *overviewSteps(
+    options: {
+      provider?: AiProvider;
+      runId?: string;
+      page?: number;
+      resultsPage?: number;
+      rankingPage?: number;
+      currentProfile?: AnalysisProfile;
+      search?: string;
+      filter?: string;
+      summary?: boolean;
+      showViewed?: boolean;
+      includeRanking?: boolean;
+      includeRecords?: boolean;
+      includeResults?: boolean;
+      scope?: import("../crawler/types").SavedListingScope;
+    } = {},
+  ): Generator<void, AnalysisOverview, void> {
+    yield;
+    const ids = this.db
+      .prepare(
+        `SELECT id FROM analysis_runs ${options.provider ? "WHERE provider=?" : ""} ORDER BY created_at DESC LIMIT 30`,
+      )
+      .all(...(options.provider ? [options.provider] : []));
+    const runs = ids.map((row) => this.run(String(row.id), false)!);
+    yield;
+    const activeRun = this.activeRun();
+    const run = options.runId ? this.run(options.runId) : activeRun || runs[0] || null;
+    const sourceValues = options.runId ? [run?.id || ""] : [];
+    const { taskSelection, productColumns, resultColumn } = productSelection(options);
+    const scopeCondition =
+      options.scope === "complete"
+        ? " WHERE l.status='complete' AND l.detail_json IS NOT NULL"
+        : options.scope === "tasks"
+          ? " WHERE (l.status!='complete' OR l.detail_json IS NULL)"
+          : "";
+    const source = `SELECT ${productColumns} FROM listings l LEFT JOIN analysis_tasks t ON ${taskSelection} LEFT JOIN analysis_runs selected_run ON selected_run.id=t.run_id${scopeCondition}`;
+    const conditions: string[] = [],
+      values: string[] = [...sourceValues];
+    if (options.search?.trim()) {
+      conditions.push("instr(lower(listing_json),lower(?))>0");
+      values.push(options.search.trim().slice(0, 200));
+    }
+    if (options.filter && options.filter !== "all") {
+      conditions.push("state=?");
+      values.push(options.filter);
+    }
+    const query = `WITH products AS (${source}) SELECT * FROM products${conditions.length ? ` WHERE ${conditions.join(" AND ")}` : ""}`;
+    // Default counts and page selection must not replay every historical task/source.
+    const stateFiltered = !!options.filter && options.filter !== "all";
+    const listingSearch = options.search?.trim()
+      ? `${scopeCondition ? " AND" : " WHERE"} instr(lower(l.listing_json),lower(?))>0`
+      : "";
+    const listingValues = options.search?.trim() ? [options.search.trim().slice(0, 200)] : [];
+    const listingSource = `FROM listings l${scopeCondition}${listingSearch}`;
+    const total = Number(
+      stateFiltered
+        ? this.db.prepare(`SELECT count(*) n FROM (${query})`).get(...values)!.n
+        : this.db.prepare(`SELECT count(*) n ${listingSource}`).get(...listingValues)!.n,
+    );
+    const totalPages = Math.max(1, Math.ceil(total / 20));
+    const page = Math.max(1, Math.min(totalPages, Math.trunc(options.page || 1)));
+    let records: AnalysisItem[] = [];
+    if (options.includeRecords !== false) {
+      const pageKeys = stateFiltered
+        ? undefined
+        : this.db
+            .prepare(`SELECT l.key ${listingSource} ORDER BY l.key ASC LIMIT 20 OFFSET ?`)
+            .all(...listingValues, (page - 1) * 20)
+            .map((row) => row.key);
+      const recordQuery = pageKeys
+        ? `WITH products AS (${source}${scopeCondition ? " AND" : " WHERE"} l.key IN (${pageKeys.map(() => "?").join(",") || "NULL"})) SELECT * FROM products${conditions.length ? ` WHERE ${conditions.join(" AND ")}` : ""} ORDER BY key ASC`
+        : `${query} ORDER BY key ASC LIMIT 20 OFFSET ?`;
+      records = this.db
+        .prepare(recordQuery)
+        .all(
+          ...(pageKeys
+            ? [...sourceValues, ...pageKeys, ...listingValues]
+            : [...values, (page - 1) * 20]),
+        )
+        .map((row) => this.item(row, options.currentProfile, options.summary));
+    }
+    yield;
+    const ranking = yield* this.rankingSteps(options, sourceValues, taskSelection, productColumns);
     const historyKeys = this.db
       .prepare(
         `SELECT a.id FROM analysis_attempts a JOIN analysis_tasks t ON a.task_id=t.id WHERE t.run_id=? ORDER BY a.created_at DESC,a.id ASC LIMIT 30`,
@@ -2286,9 +2350,7 @@ export class AnalysisStore {
       run: run ? this.run(run.id) : null,
       activeRun: this.activeRun(),
       runs,
-      ranking: currentRanking,
-      ...(rankingPagination ? { rankingPagination } : {}),
-      manualReview: currentManual,
+      ...ranking,
       records: { page, totalPages, total, items: records },
       history,
       results: {

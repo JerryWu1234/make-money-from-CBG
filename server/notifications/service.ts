@@ -11,8 +11,7 @@ import {
 } from "./settings";
 
 type ReadRanking = typeof import("../analysis/controller").pendingRecommendationEmail;
-const interval = 60_000;
-const retryDelay = 5 * interval;
+const retryDelay = 5 * 60_000;
 
 export class EmailNotifications {
   private settings?: EmailSettings;
@@ -21,7 +20,9 @@ export class EmailNotifications {
     EmailStatus,
     "lastCheckedAt" | "lastSentAt" | "lastSentCount" | "error" | "retryAt"
   > = {};
-  private timer?: ReturnType<typeof setTimeout>;
+  private retry?: ReturnType<typeof setTimeout>;
+  private readonly changed = new Set<string>();
+  private reconcile = false;
   private pending?: Promise<void>;
   private unsavedReceipt?: () => void;
   private readonly shutdown = new AbortController();
@@ -30,8 +31,8 @@ export class EmailNotifications {
   constructor(
     private readonly openVault = openEmailVault,
     private readonly send = sendGmail,
-    private readonly readRanking: ReadRanking = async (hash, signal) =>
-      (await import("../analysis/controller")).pendingRecommendationEmail(hash, signal),
+    private readonly readRanking: ReadRanking = async (hash, signal, keys) =>
+      (await import("../analysis/controller")).pendingRecommendationEmail(hash, signal, keys),
   ) {}
 
   private load() {
@@ -85,31 +86,55 @@ export class EmailNotifications {
   }
 
   private configure(next?: EmailSettings) {
-    clearTimeout(this.timer);
+    clearTimeout(this.retry);
+    this.retry = undefined;
+    this.changed.clear();
+    this.reconcile = false;
     this.settings = next;
     this.activity = {};
-    if (!this.pending) this.schedule(0);
+    this.notify();
   }
 
-  private schedule(delay: number) {
-    if (!this.settings?.enabled || this.shutdown.signal.aborted) return;
-    this.timer = setTimeout(() => {
-      const settings = this.settings!;
-      this.pending = this.check(settings).finally(() => {
+  // A missing key list means startup, enabling notifications or a global rule change.
+  notify(keys?: readonly string[]) {
+    if (!this.settings?.enabled || this.shutdown.signal.aborted || keys?.length === 0) return;
+    // New results should not sit behind a failed delivery's retry timer.
+    clearTimeout(this.retry);
+    this.retry = undefined;
+    this.enqueue(keys);
+    this.drain();
+  }
+
+  private enqueue(keys?: readonly string[]) {
+    if (!keys) this.reconcile = true;
+    else if (!this.reconcile) for (const key of keys) this.changed.add(key);
+  }
+
+  private drain() {
+    if (this.pending || this.retry || this.shutdown.signal.aborted) return;
+    if (!this.settings?.enabled || (!this.reconcile && !this.changed.size)) return;
+    // Coalesce synchronous commits. Arrivals during a read or SMTP send stay queued.
+    this.pending = Promise.resolve()
+      .then(async () => {
+        if (!this.settings?.enabled || this.shutdown.signal.aborted) return;
+        const keys = this.reconcile ? undefined : [...this.changed];
+        this.changed.clear();
+        this.reconcile = false;
+        await this.check(this.settings, keys);
+      })
+      .finally(() => {
         this.pending = undefined;
-        this.schedule(settings !== this.settings ? 0 : this.activity.error ? retryDelay : interval);
+        this.drain();
       });
-    }, delay);
-    this.timer.unref();
   }
 
-  private async check(settings: EmailSettings) {
+  private async check(settings: EmailSettings, keys?: string[]) {
     const { signal } = this.shutdown;
     try {
       // A transient SQLite error after SMTP acceptance should retry the write, not the mail.
       this.saveReceipt();
       const hash = createHash("sha256").update(settings.recipient).digest("hex");
-      const batch = await this.readRanking(hash, signal);
+      const batch = await this.readRanking(hash, signal, keys);
       if (signal.aborted || settings !== this.settings) return;
       this.activity.lastCheckedAt = Date.now();
       if (batch.ranking.length) {
@@ -122,6 +147,7 @@ export class EmailNotifications {
         this.unsavedReceipt = batch.markSent;
         this.saveReceipt();
         if (settings !== this.settings) return;
+        if (batch.hasMore) this.notify(keys);
       }
       delete this.activity.error;
       delete this.activity.retryAt;
@@ -132,7 +158,15 @@ export class EmailNotifications {
         : error instanceof EmailError
           ? error.message
           : "无法读取推荐榜";
+      const arrived = this.reconcile || this.changed.size > 0;
+      this.enqueue(keys);
+      if (arrived) return;
       this.activity.retryAt = Date.now() + retryDelay;
+      this.retry = setTimeout(() => {
+        this.retry = undefined;
+        this.drain();
+      }, retryDelay);
+      this.retry.unref();
     }
   }
 
@@ -143,7 +177,7 @@ export class EmailNotifications {
 
   async stop() {
     this.shutdown.abort();
-    clearTimeout(this.timer);
+    clearTimeout(this.retry);
     await this.pending;
     this.saveReceipt();
   }
@@ -155,6 +189,10 @@ const runtime = globalThis as typeof globalThis & { [key]?: EmailNotifications }
 export function emailNotifications() {
   assertServiceOpen();
   return (runtime[key] ??= new EmailNotifications());
+}
+
+export function notifyRecommendationChanges(keys?: readonly string[]) {
+  runtime[key]?.notify(keys);
 }
 
 export function initializeEmailNotifications() {
