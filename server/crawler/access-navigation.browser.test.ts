@@ -15,23 +15,34 @@ afterAll(async () => {
   await browser?.close();
 });
 
-it.each(["login.py", "show_login.py"])(
+it.each(["/cgi-bin/login.py", "/cgi-bin/show_login.py", "/web/?owurl=%2Fcgi-bin%2Flogin.py%3F"])(
   "详情HTTP重定向到%s时只访问一次并明确要求登录",
   async (loginPage) => {
     const page = await browser.newPage();
     const url = "https://xyq.cbg.163.com/equip?s=1&eid=redirect-fixture";
-    let visits = 0;
+    const destination = new URL(loginPage, url).href;
+    const visits: string[] = [];
     try {
-      await page.route("https://xyq.cbg.163.com/**", (route) => {
-        if (route.request().url() === url) {
-          visits++;
-          return route.fulfill({ status: 302, headers: { location: `/cgi-bin/${loginPage}` } });
+      // page.route only handles the initial URL in a redirect chain. Mock every hop in Chrome.
+      const session = await page.context().newCDPSession(page);
+      session.on("Fetch.requestPaused", async ({ requestId, request, resourceType }) => {
+        if (resourceType === "Document") visits.push(request.url);
+        if (request.url === url) {
+          await session.send("Fetch.fulfillRequest", {
+            requestId,
+            responseCode: 302,
+            responseHeaders: [{ name: "Location", value: destination }],
+          });
+          return;
         }
-        return route.fulfill({
-          contentType: "text/html",
-          body: "<meta charset=utf-8><h1>扫码登录</h1>",
+        await session.send("Fetch.fulfillRequest", {
+          requestId,
+          responseCode: request.url === destination ? 200 : 404,
+          responseHeaders: [{ name: "Content-Type", value: "text/html; charset=utf-8" }],
+          body: Buffer.from('<link rel="icon" href="data:,"><h1>扫码登录</h1>').toString("base64"),
         });
       });
+      await session.send("Fetch.enable");
       const error = await collectRole(
         page,
         { key: "1:redirect-fixture", serverId: "1", eid: "redirect-fixture", url } as Listing,
@@ -42,7 +53,8 @@ it.each(["login.py", "show_login.py"])(
         },
       ).catch((failure: unknown) => failure);
       expect(error).toMatchObject({ name: "CrawlAccessError", kind: "login" });
-      expect(visits).toBe(1);
+      expect(visits).toEqual([url, destination]);
+      expect(page.url()).toBe(destination);
     } finally {
       await page.close();
     }

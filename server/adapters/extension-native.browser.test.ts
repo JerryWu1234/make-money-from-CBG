@@ -515,7 +515,7 @@ describe("isolated extension observation and semantic targeting", () => {
   it.each([
     {
       name: "logged-in /web/ user header with arrow",
-      html: `<style>.caption_bsk6o{display:flex;align-items:center}.arrow_S8jJi{width:0;height:0;border-top:4px solid #fff;border-left:4px solid transparent;border-right:4px solid transparent;overflow:hidden}</style><span class="caption_bsk6o flex items-center"><div class="menuTitle_yxeWz flex"><div><div class="name_qE4vi max-w-28 truncate">戚丿飘翔</div><div class="server_SVsuG">名扬三界-高级神佑</div></div></div><i class="arrow_S8jJi"></i></span>`,
+      html: `<style>.caption_bsk6o{display:flex;align-items:center}.arrow_S8jJi{width:0;height:0;border-top:4px solid #fff;border-left:4px solid transparent;border-right:4px solid transparent;overflow:hidden}</style><span class="caption_bsk6o flex items-center"><div class="menuTitle_yxeWz flex"><div><div class="name_qE4vi max-w-28 truncate">测试角色</div><div class="server_SVsuG">测试大区-测试服务器</div></div></div><i class="arrow_S8jJi"></i></span>`,
       expectedAuthenticated: true,
       expectedAccess: "normal",
     },
@@ -539,7 +539,21 @@ describe("isolated extension observation and semantic targeting", () => {
     },
     {
       name: "hidden /web/ user header stays unknown",
-      html: `<span class="caption_bsk6o flex items-center" style="display:none"><div class="menuTitle_yxeWz flex"><div><div class="name_qE4vi">戚丿飘翔</div></div></div><i class="arrow_S8jJi"></i></span>`,
+      html: `<span class="caption_bsk6o flex items-center" style="display:none"><div class="menuTitle_yxeWz flex"><div><div class="name_qE4vi">测试角色</div></div></div><i class="arrow_S8jJi"></i></span>`,
+      expectedAuthenticated: undefined,
+      expectedAccess: "normal",
+    },
+    {
+      name: "wrapped login takes precedence over stale logged-in header",
+      query: "owurl=%2Fcgi-bin%2Flogin.py%3F",
+      html: `<div class="menuDetail_fzpQV"><a class="logout_nBovb" stat="cid:head_user_1;text:ET_">退出</a></div>`,
+      expectedAuthenticated: false,
+      expectedAccess: "login",
+    },
+    {
+      name: "unrelated homepage redirect stays unknown",
+      query: "owurl=%2Fcgi-bin%2Fequipquery.py",
+      html: `<main>首页</main>`,
       expectedAuthenticated: undefined,
       expectedAccess: "normal",
     },
@@ -550,7 +564,7 @@ describe("isolated extension observation and semantic targeting", () => {
       expectedAccess: "normal",
     },
   ])("detects /web/ HTML login state without API calls: $name", async (test) => {
-    const page = await fixture(test.html, "", "/web/");
+    const page = await fixture(test.html, test.query ?? "", "/web/");
     try {
       await page.addScriptTag({ content: script("main.js") });
       await expect

@@ -214,6 +214,11 @@
     1: "1年内",
   };
   const isWebAppPath = () => /^\/(?:$|web(?:\/|$))/.test(location.pathname);
+  const isWebLoginRedirect = () => {
+    if (!/^\/web\/?$/.test(location.pathname)) return false;
+    const paths = new URLSearchParams(location.search).getAll("owurl");
+    return paths.length === 1 && /^\/cgi-bin\/(?:show_login|login)\.py\??$/.test(paths[0]);
+  };
   const isWebRoleSearch = () =>
     location.pathname === "/web/advance/search" &&
     new URLSearchParams(location.search).get("search_type") === "overall_search_role";
@@ -871,7 +876,8 @@
     const hasLogout = hasLegacyLogout || hasWebLogout;
     const hasWebLogin =
       isWebApp &&
-      ([...document.querySelectorAll('a[stat*="cid:header_login"]')].some(visible) ||
+      (isWebLoginRedirect() ||
+        [...document.querySelectorAll('a[stat*="cid:header_login"]')].some(visible) ||
         [...document.querySelectorAll('a[href*="/show_login"], a[href*="/web/login"]')].some(
           (node) => visible(node) && /^(?:请)?登录$/.test(text(node)),
         ) ||

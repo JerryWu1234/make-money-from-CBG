@@ -893,7 +893,7 @@
             );
           }
       }
-      if (location.pathname.startsWith("/web/equip/")) {
+      if (isWebDetail()) {
         const segs = location.pathname.split("/").filter(Boolean);
         const routeMatches =
           webEquip &&
@@ -949,9 +949,7 @@
       globals.modelMetadata = models;
       const encoded =
         document.querySelector("#equip_desc_value, #pet_desc")?.value ||
-        (location.pathname.startsWith("/web/equip/") && webEquipPath === location.pathname
-          ? webEquipDesc
-          : "");
+        (isWebDetail() && webEquipPath === location.pathname ? webEquipDesc : "");
       safe(() => {
         if (!encoded) return;
         const decoded =
