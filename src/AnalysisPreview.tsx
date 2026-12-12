@@ -486,6 +486,14 @@ export function AnalysisPreview() {
                 分析设置
               </button>
               <EmailNotificationButton />
+              <a
+                href="/?setup=extension"
+                className="analysis-button analysis-button-outline"
+                target="_blank"
+                rel="noreferrer"
+              >
+                扩展安装与权限
+              </a>
               {running && (
                 <button
                   className="analysis-button analysis-button-stop"

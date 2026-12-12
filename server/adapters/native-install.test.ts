@@ -25,6 +25,9 @@ it("installs every local host dependency and limits the manifest to one fixed ex
   expect(manifest.path).toBe("/private/tmp/host fixture/launch-host");
   expect(() => world.manifest("/private/tmp/host", "*")).toThrow();
   const installer = readFileSync(path.join(directory, "install.mjs"), "utf8");
-  expect(installer).toContain("HOST_FILES.filter");
+  expect(installer).toContain("createInstaller");
+  expect(readFileSync(path.join(directory, "installation.mjs"), "utf8")).toContain(
+    "HOST_FILES.filter",
+  );
   expect(installer).toContain("for (const name of HOST_FILES)");
 });

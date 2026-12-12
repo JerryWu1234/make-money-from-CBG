@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { ExtensionSetup } from "./ExtensionSetup";
 
 export type BrowserMode = "dedicated" | "daily";
 export type AccessAdapter = "playwright" | "extension-native";
@@ -47,17 +48,24 @@ export function BrowserSettings({
   onMode,
   onAdapter,
   onSaved,
+  setupOpen,
+  nativeLoggedIn,
+  onSetupOpen,
 }: {
   active: boolean;
   onBusy: (busy: boolean) => void;
   onMode: (mode: BrowserMode) => void;
   onAdapter?: (adapter: AccessAdapter) => void;
   onSaved: (mode: BrowserMode) => Promise<void>;
+  setupOpen: boolean;
+  nativeLoggedIn: boolean;
+  onSetupOpen: (open: boolean) => void;
 }) {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const [setupReady, setSetupReady] = useState(false);
   const mode = useRef<BrowserMode | null>(null);
   const adapter = useRef<AccessAdapter | null>(null);
   const visibility = useRef<boolean | null>(null);
@@ -136,7 +144,11 @@ export function BrowserSettings({
     setError("");
     try {
       const data = await request({ mode: next, showWorkPages, accessAdapter });
-      if (data.mode !== next || data.showWorkPages !== showWorkPages)
+      if (
+        data.mode !== next ||
+        data.showWorkPages !== showWorkPages ||
+        (data.accessAdapter ?? "playwright") !== accessAdapter
+      )
         throw new Error("浏览器设置未保存，请重试");
       mode.current = data.mode;
       adapter.current = data.accessAdapter ?? "playwright";
@@ -146,6 +158,7 @@ export function BrowserSettings({
       onAdapter?.(data.accessAdapter ?? "playwright");
       await onSaved(data.mode);
     } catch (cause) {
+      if (setupOpen) throw cause;
       setError(cause instanceof Error ? cause.message : "浏览器运行方式保存失败，请重试");
     } finally {
       pending.current = false;
@@ -160,7 +173,7 @@ export function BrowserSettings({
         <legend>浏览器运行方式</legend>
         <p className="status-note">
           {settings?.accessAdapter === "extension-native"
-            ? "切换后自动打开藏宝阁首页并连接扩展。登录后点击“开始采集详情”，采集启动时会自动开始裸号分析。"
+            ? "首次使用请打开下方「扩展安装与权限」。登录后点击「开始采集详情」，采集启动后会自动分析裸号。"
             : "默认使用项目专用浏览器保存登录。重启服务复用本机登录，无需日常 Chrome 调试授权；登录过期仍需扫码。"}
         </p>
         <div className="browser-mode-options">
@@ -217,6 +230,28 @@ export function BrowserSettings({
           )}
         </div>
       </fieldset>
+      <button
+        type="button"
+        className="btn-secondary setup-entry"
+        aria-haspopup="dialog"
+        onClick={() => onSetupOpen(true)}
+      >
+        {setupReady && nativeLoggedIn && settings?.accessAdapter === "extension-native"
+          ? "扩展已就绪 · 管理"
+          : "扩展安装与权限"}
+      </button>
+      {setupOpen && (
+        <ExtensionSetup
+          locked={active || loading || saving || !settings || !!settings.busy}
+          onEnable={async () => {
+            if (settings) await save(settings.mode, settings.showWorkPages, "extension-native");
+          }}
+          onClose={(ready) => {
+            setSetupReady(ready);
+            onSetupOpen(false);
+          }}
+        />
+      )}
       <p className="status-note" role="status">
         {loading
           ? "正在读取浏览器运行方式…"

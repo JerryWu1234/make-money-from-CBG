@@ -20,6 +20,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import type { DatabaseSync } from "node:sqlite";
 import { EventEmitter } from "node:events";
 import { BridgeStore, validateBridgeEnvelope } from "./bridge-store";
+import { SetupProbe } from "./setup-probe";
 import {
   type ActionPlan,
   type NativeNavigationReceipt,
@@ -294,6 +295,7 @@ export class ExtensionNativeRuntime implements PageObserver, UiDriver {
     }
   >();
   private socket?: Socket;
+  private readonly setup = new SetupProbe();
   private server?: Server;
   private stopped = true;
   private idle = false;
@@ -650,6 +652,15 @@ export class ExtensionNativeRuntime implements PageObserver, UiDriver {
       throw error;
     }
   }
+  async setupStatus(expected: { extensionId: string; extensionBuild: string; hostBuild: string }) {
+    const socket = this.socket;
+    return this.setup.check(expected, {
+      connected: () => !!socket && !socket.destroyed && socket === this.socket,
+      query: (command) =>
+        this.request({ kind: "setup-check", command, actionId: randomUUID() }, 2500),
+      snapshot: () => this.snapshot(),
+    });
+  }
   status(): NativeRuntimeStatus {
     return {
       adapter: this.mode,
@@ -708,6 +719,7 @@ export class ExtensionNativeRuntime implements PageObserver, UiDriver {
       return;
     }
     this.socket = socket;
+    this.setup.reset();
     let buffer = "",
       processing: Promise<void> = Promise.resolve();
     socket.setEncoding("utf8");
@@ -725,7 +737,7 @@ export class ExtensionNativeRuntime implements PageObserver, UiDriver {
         try {
           const value: unknown = JSON.parse(line);
           processing = processing
-            .then(() => this.receive(value))
+            .then(() => (this.socket === socket ? this.receive(value) : undefined))
             .catch((error) =>
               this.stop(error instanceof Error ? error.message : "bridge-invalid-message"),
             );
@@ -760,6 +772,7 @@ export class ExtensionNativeRuntime implements PageObserver, UiDriver {
     const message = value as Record<string, unknown>;
     if (message.kind === "host-hello") {
       if (message.version !== 1) throw new Error("native-protocol-version");
+      this.setup.hello(message);
       return;
     }
     if (message.kind === "input-result") {
@@ -781,6 +794,7 @@ export class ExtensionNativeRuntime implements PageObserver, UiDriver {
       if (message.reason !== "server-stop") this.idle = false;
       this.stopped = true;
       this.reason = String(message.reason);
+      this.setup.failure(message);
       for (const [id, pending] of this.pending) {
         // An earlier stop notification may overtake a new read-only status request.
         // Keep waiting for its real, same-action reply; never preserve input authorization.

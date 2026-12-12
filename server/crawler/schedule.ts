@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { browserControl, browserBusyError } from "../browser-settings";
 import { openCbg, checkCbgStatus } from "../cbg";
 import { diagnostics } from "../diagnostics";
 import type { OpenCbgResult } from "../types";
@@ -48,7 +49,15 @@ const driver: ScanDriver = {
       },
     );
   },
-  startCrawl: (canStart) => startCrawl("scheduled", canStart),
+  async startCrawl(canStart) {
+    if (browserControl.changing) throw browserBusyError();
+    browserControl.pending++;
+    try {
+      return await startCrawl("scheduled", canStart);
+    } finally {
+      browserControl.pending--;
+    }
+  },
   crawlActivity,
   stopCrawl,
 };

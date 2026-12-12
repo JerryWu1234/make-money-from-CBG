@@ -204,6 +204,129 @@ async function mount(
 }
 
 const cdpOption = (page: Page) => page.getByRole("checkbox", { name: /^使用日常 Chrome/ });
+test("扩展安装、系统授权复查、暂停与更新均不启动采集", async ({ page }, testInfo) => {
+  const state = await mount(page);
+  const actions: string[] = [];
+  const disk = {
+    state: "missing",
+    version: "1.2.0",
+    revision: "1".repeat(64),
+    extensionId: "a".repeat(32),
+    chrome: true,
+    extension: "/Users/example/Library/Application Support/CBGAccess/extension",
+    node: "/Users/example/.vite-plus/js_runtime/node/26.15.0/bin/node",
+    socketPath: "/Users/example/project/data/cbg-access.sock",
+    previousSocket: "",
+    otherId: false,
+  };
+  const check = {
+    connection: "offline",
+    page: undefined as string | undefined,
+    permissions: { accessibility: true, inputMonitoring: false, inputMonitorActive: false },
+  };
+  let busy = false;
+  await page.route("**/api/browser/extension-setup**", (route) => {
+    const req = route.request();
+    expect(req.headers()["x-cbg-setup"]).toBe("1");
+    if (req.method() === "POST") {
+      const body = req.postDataJSON();
+      actions.push(body.action);
+      if (body.action === "install") {
+        expect(body.revision).toBe(disk.revision);
+        if (disk.previousSocket) expect(body.confirmMigration).toBe(true);
+        disk.state = "current";
+        disk.previousSocket = "";
+      }
+      return route.fulfill({ json: { ok: true } });
+    }
+    return route.fulfill({
+      json: {
+        disk,
+        enabled: state.accessAdapter === "extension-native",
+        busy,
+        check: state.accessAdapter === "extension-native" && !busy ? check : undefined,
+      },
+    });
+  });
+  const dialog = page.getByRole("dialog", { name: "扩展安装与权限" });
+  const button = (name: string) => dialog.getByRole("button", { name, exact: true });
+  const refresh = () => button("重新检测").click();
+  await page.getByRole("button", { name: "扩展安装与权限" }).click();
+  await button("准备安装").click();
+  expect(actions).toEqual([]);
+  await button("确认安装").click();
+  await expect(button("启用扩展通路并检测")).toBeVisible();
+  expect(state.saves).toHaveLength(0);
+  await dialog.screenshot({ path: testInfo.outputPath("installation.png") });
+  check.connection = "monitor-failed";
+  await button("启用扩展通路并检测").click();
+  await expect(button("前往输入监控")).toBeEnabled();
+  expect(state.opens).toBe(0);
+  await dialog.screenshot({ path: testInfo.outputPath("permissions.png") });
+  await button("前往输入监控").click();
+  await expect(dialog.getByText("待授权", { exact: true })).toBeVisible();
+  await expect(button("重新检测")).toBeEnabled();
+  check.connection = "online";
+  check.page = "paused";
+  check.permissions.inputMonitoring = true;
+  check.permissions.inputMonitorActive = true;
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(dialog.getByText("已手动暂停", { exact: true })).toBeVisible();
+  check.page = "refresh";
+  await refresh();
+  await expect(dialog.getByText("待刷新", { exact: true })).toBeVisible();
+  check.page = "logged-in";
+  state.ready = true;
+  await refresh();
+  await expect(dialog.getByText(/扩展已就绪/)).toBeVisible();
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "扩展已就绪 · 管理" }).click();
+  disk.state = "update";
+  disk.previousSocket = "/Users/example/old-project/data/cbg-access.sock";
+  busy = true;
+  await refresh();
+  await expect(button("更新组件")).toBeDisabled();
+  busy = false;
+  await refresh();
+  await button("更新组件").click();
+  await expect(dialog.getByText(disk.previousSocket)).toBeVisible();
+  await page.setViewportSize({ width: 360, height: 800 });
+  expect(await dialog.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
+  await button("确认迁移并安装").click();
+  await expect(dialog.getByText(/扩展已就绪/)).toBeVisible();
+  expect(actions).toEqual(["install", "monitoring", "install"]);
+  expect(state.opens).toBe(0);
+  expect(state.captureStarts).toBe(0);
+  expect(state.analysisStarts).toBe(0);
+});
+
+test("从分析页进入扩展面板时只检查状态，关闭后不会补开官网", async ({ page }) => {
+  const state = await mount(page, { accessAdapter: "extension-native" });
+  await page.route("**/api/browser/extension-setup**", (route) => {
+    expect(route.request().method()).toBe("GET");
+    return route.fulfill({
+      json: {
+        enabled: true,
+        busy: false,
+        disk: { state: "current", revision: "1".repeat(64), chrome: true, version: "1.2.0" },
+        check: { connection: "online", page: "closed" },
+      },
+    });
+  });
+  state.statusOverride = { connected: true, url: "", isLoggedIn: false };
+  await page.goto("http://browser-settings.test/?setup=extension");
+  const dialog = page.getByRole("dialog", { name: "扩展安装与权限" });
+  await expect(dialog.getByRole("button", { name: "打开藏宝阁" })).toBeVisible();
+  await dialog.getByRole("button", { name: "关闭扩展设置" }).click();
+  await expect(page).toHaveURL("http://browser-settings.test/");
+  const before = state.statusReads;
+  await expect.poll(() => state.statusReads).toBeGreaterThan(before);
+  expect(state.opens).toBe(0);
+  expect(state.saves).toHaveLength(0);
+  expect(state.captureStarts).toBe(0);
+  expect(state.analysisStarts).toBe(0);
+});
+
 const previewOption = (page: Page) => page.getByRole("checkbox", { name: /^显示操作过程/ });
 
 for (const mode of ["dedicated", "daily"] as const) {
@@ -423,6 +546,12 @@ test("扩展连接不触发采集或分析，点击采集时只发送一次并�
   await expect(page.getByRole("heading", { name: "藏宝阁角色采集", exact: true })).toBeVisible();
   await expect(page.getByRole("region", { name: "角色查询流程" })).toHaveCount(0);
   await expect(page.getByRole("checkbox", { name: /使用日常 Chrome/ })).toHaveCount(0);
+  await expect(page.getByText("无需点击扩展或开始查询。", { exact: false })).toBeVisible();
+  const capture = page.getByRole("button", { name: "开始采集详情", exact: true });
+  await expect(capture).toBeDisabled();
+  await expect(page.locator("#open-cbg-btn")).toHaveCount(0);
+  expect(state.opens).toBe(0);
+  state.statusOverride = { connected: true, url: "", isLoggedIn: false };
   await expect.poll(() => state.opens).toBe(1);
   expect(state.captureStarts).toBe(0);
   expect(state.analysisStarts).toBe(0);
@@ -432,7 +561,6 @@ test("扩展连接不触发采集或分析，点击采集时只发送一次并�
   state.ready = true;
   state.queryRunning = false;
   state.statusOverride = { url: "http://browser-settings.test/role" };
-  const capture = page.getByRole("button", { name: "开始采集详情", exact: true });
   await expect(capture).toBeEnabled();
   await expect(page.locator("#open-cbg-btn")).toHaveCount(0);
   expect(state.captureStarts).toBe(0);
@@ -444,7 +572,7 @@ test("扩展连接不触发采集或分析，点击采集时只发送一次并�
   expect(await page.evaluate(() => localStorage.getItem("cbg-crawl-concurrency"))).toBe("8");
 });
 
-test("切到扩展通路后旧浏览器就绪状态失效，只连接首页，不启动采集和分析", async ({ page }) => {
+test("切到离线扩展后旧浏览器就绪状态失效，恢复登录后不自动采集或分析", async ({ page }) => {
   const state = await mount(page, { mode: "daily", ready: true, checkpoint: false });
   const capture = page.getByRole("button", { name: "开始采集详情", exact: true });
   await expect(capture).toBeEnabled();
@@ -452,13 +580,65 @@ test("切到扩展通路后旧浏览器就绪状态失效，只连接首页，�
     .getByRole("combobox", { name: "官网交互通路", exact: true })
     .selectOption("extension-native");
   await expect(page.getByRole("heading", { name: "藏宝阁角色采集", exact: true })).toBeVisible();
-  await expect.poll(() => state.opens).toBe(1);
   await expect(capture).toBeDisabled();
+  await expect(page.locator("#open-cbg-btn")).toHaveCount(0);
+  expect(state.opens).toBe(0);
   expect(state.captureStarts).toBe(0);
   state.ready = true;
-  state.queryRunning = false;
   await expect(capture).toBeEnabled();
-  expect(state.opens).toBe(1);
+  expect(state.opens).toBe(0);
+  expect(state.captureStarts).toBe(0);
+  expect(state.analysisStarts).toBe(0);
+});
+
+test("开启设置会取消等待中的采集准备，登录后仍需明确开始", async ({ page }) => {
+  const state = await mount(page, { accessAdapter: "extension-native", checkpoint: false });
+  state.statusOverride = { connected: true, url: "https://xyq.cbg.163.com/", isLoggedIn: false };
+  const start = page.getByRole("button", { name: "开始采集详情", exact: true });
+  await expect(start).toBeEnabled();
+  await start.click();
+  await expect(page.getByRole("button", { name: "取消继续采集" })).toBeVisible();
+  state.queryRunning = false;
+  await page.route("**/api/browser/extension-setup**", (route) =>
+    route.fulfill({
+      json: {
+        enabled: true,
+        busy: false,
+        disk: { state: "missing", chrome: true, revision: "1".repeat(64) },
+      },
+    }),
+  );
+  await page.getByRole("button", { name: "扩展安装与权限" }).click();
+  await page.getByRole("button", { name: "关闭扩展设置" }).click();
+  state.statusOverride = {
+    connected: true,
+    url: "https://xyq.cbg.163.com/",
+    isLoggedIn: true,
+    loginStatus: "logged_in",
+  };
+  await expect(page.getByText("已登录，可直接开始采集", { exact: true })).toBeVisible();
+  expect(state.captureStarts).toBe(0);
+  expect(state.analysisStarts).toBe(0);
+  await start.click();
+  await expect.poll(() => state.captureStarts).toBe(1);
+  expect(state.analysisStarts).toBe(0);
+});
+
+test("扩展连接检查只读取状态，不发起恢复或业务查询", async ({ page }) => {
+  const state = await mount(page, {
+    mode: "daily",
+    accessAdapter: "extension-native",
+    ready: false,
+    checkpoint: false,
+  });
+  state.statusFailures = 5;
+  const check = page.getByRole("button", { name: "重新检查连接", exact: true });
+  await expect(check).toBeVisible();
+  const before = state.statusReads;
+  state.statusFailures = 0;
+  await check.click();
+  await expect.poll(() => state.statusReads).toBeGreaterThan(before);
+  expect(state.opens).toBe(0);
   expect(state.captureStarts).toBe(0);
   expect(state.analysisStarts).toBe(0);
 });
@@ -470,6 +650,7 @@ test("扩展状态轮询从断开中恢复，不重复开页或启动采集和�
     ready: false,
     checkpoint: false,
   });
+  state.statusOverride = { connected: true, url: "", isLoggedIn: false };
   await expect.poll(() => state.opens).toBe(1);
   state.statusFailures = 5;
   await expect(page.getByText("模拟扩展状态读取失败", { exact: false })).toBeVisible();
@@ -477,6 +658,7 @@ test("扩展状态轮询从断开中恢复，不重复开页或启动采集和�
   state.statusFailures = 0;
   state.queryRunning = false;
   state.ready = true;
+  state.statusOverride = undefined;
   await expect.poll(() => state.statusReads).toBeGreaterThan(before);
   await expect(page.getByRole("button", { name: "开始采集详情", exact: true })).toBeEnabled();
   expect(state.opens).toBe(1);
