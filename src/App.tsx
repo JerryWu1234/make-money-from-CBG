@@ -146,13 +146,9 @@ export function App() {
   }, [request]);
 
   const nativeMode = accessAdapter === "extension-native";
-  const offerNativeOpen =
-    nativeMode &&
-    !!result?.connected &&
-    !result.url &&
-    !result.isLoggedIn &&
-    !result.error &&
-    !transportError;
+  const nativeConnected =
+    nativeMode && result?.connected === true && !result.error && !transportError;
+  const offerNativeOpen = nativeConnected && !result.url && !result.isLoggedIn;
   const step = result?.workflowStep || "idle";
   const running = result?.running === true;
   const querying = running;
@@ -355,9 +351,7 @@ export function App() {
           <aside className="workspace-browser-options" aria-label="浏览器设置">
             <BrowserSettings
               setupOpen={setupOpen}
-              nativeLoggedIn={
-                nativeMode && !!result?.connected && !!result.isLoggedIn && !transportError
-              }
+              nativeLoggedIn={nativeConnected && result.isLoggedIn === true}
               onSetupOpen={(open) => {
                 setSetupOpen(open);
                 if (open) return;
@@ -383,12 +377,22 @@ export function App() {
             !running &&
             !transportError &&
             !result?.error &&
-            (nativeMode || completed)
+            (nativeMode ? nativeConnected : completed)
           }
-          canPrepare={nativeMode && !browserSettingsBusy && !running}
+          canPrepare={nativeConnected && !browserSettingsBusy && !running}
           onRunning={setCrawling}
-          onPrepare={browserSettingsBusy ? undefined : () => request(true)}
-          preparationError={starting || running ? null : transportError || result?.error?.message}
+          onPrepare={
+            browserSettingsBusy || (nativeMode && !nativeConnected)
+              ? undefined
+              : () => request(true)
+          }
+          preparationError={
+            setupOpen
+              ? "已取消等待中的采集准备，请完成扩展设置后手动开始采集。"
+              : starting || running
+                ? null
+                : transportError || result?.error?.message
+          }
         />
       </div>
     </main>

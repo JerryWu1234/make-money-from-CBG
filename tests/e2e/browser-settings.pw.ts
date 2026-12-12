@@ -565,6 +565,37 @@ test("切到扩展通路后旧浏览器就绪状态失效，等待自动观察�
   expect(state.captureStarts).toBe(0);
 });
 
+test("开启设置会取消等待中的采集准备，登录后仍需明确开始", async ({ page }) => {
+  const state = await mount(page, { accessAdapter: "extension-native", checkpoint: false });
+  state.statusOverride = { connected: true, url: "https://xyq.cbg.163.com/", isLoggedIn: false };
+  const start = page.getByRole("button", { name: "开始采集详情", exact: true });
+  await expect(start).toBeEnabled();
+  await start.click();
+  await expect(page.getByRole("button", { name: "取消继续采集" })).toBeVisible();
+  state.queryRunning = false;
+  await page.route("**/api/browser/extension-setup**", (route) =>
+    route.fulfill({
+      json: {
+        enabled: true,
+        busy: false,
+        disk: { state: "missing", chrome: true, revision: "1".repeat(64) },
+      },
+    }),
+  );
+  await page.getByRole("button", { name: "扩展安装与权限" }).click();
+  await page.getByRole("button", { name: "关闭扩展设置" }).click();
+  state.statusOverride = {
+    connected: true,
+    url: "https://xyq.cbg.163.com/",
+    isLoggedIn: true,
+    loginStatus: "logged_in",
+  };
+  await expect(page.getByText("已登录，可直接开始采集", { exact: true })).toBeVisible();
+  expect(state.captureStarts).toBe(0);
+  await start.click();
+  await expect.poll(() => state.captureStarts).toBe(1);
+});
+
 test("扩展连接检查只读取状态，不发起恢复或业务查询", async ({ page }) => {
   const state = await mount(page, {
     mode: "daily",
