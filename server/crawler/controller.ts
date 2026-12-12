@@ -24,6 +24,7 @@ import { headRefreshSettings } from "./head-refresh-settings";
 import { roleTrainingSettings } from "./role-training-settings";
 import { watchCrawlAccess } from "./access-guard";
 import { createCaptureFailureBudget, CrawlFailureLimitError } from "./failure-budget";
+import type { CrawlLease } from "../access";
 
 type CrawlRuntime = {
   storage?: CrawlStore;
@@ -62,6 +63,7 @@ export interface ActiveCrawl {
   origin: CrawlOrigin;
   startedAt: number;
   completion: Promise<CrawlStatus>;
+  lease?: CrawlLease;
 }
 export interface CrawlStartResult {
   status: CrawlStatus;
@@ -129,7 +131,18 @@ export function savedRecords(
 ) {
   return store().records(page, pageSize, scope);
 }
-export function stopCrawl(reason: "manual" | "time_limit" = "manual") {
+export function stopCrawl(reason: "manual" | "time_limit" = "manual", expectedLease?: CrawlLease) {
+  if (expectedLease) {
+    const active = cache.activeRun?.lease;
+    if (
+      !cache.abort ||
+      active?.owner !== expectedLease.owner ||
+      active.fence !== expectedLease.fence
+    )
+      throw new Error("目标采集批次已变化，停止请求失效");
+    const current = store().crawlLease(expectedLease.owner);
+    if (current.fence !== expectedLease.fence) throw new Error("目标采集批次已变化，停止请求失效");
+  }
   diagnostics.record("crawl.stop_requested", { running: isCrawling(), reason });
   cache.abort?.abort(
     Object.assign(new Error(reason === "time_limit" ? "达到最长运行时长" : "用户暂停采集"), {
@@ -390,7 +403,7 @@ export async function startCrawl(
     .finally(() => {
       cache.activeRun = null;
     });
-  const activity = { origin, startedAt: started, completion };
+  const activity = { origin, startedAt: started, completion, lease: crawlLease };
   cache.activeRun = activity;
   return { status: crawlStatus(), started: true, activity };
 }
@@ -400,14 +413,40 @@ async function startNativeCrawl(
   canStart: (() => boolean) | undefined,
   options: CrawlOptions,
 ): Promise<CrawlStartResult> {
-  const { nativeAccess, nativeAccessOwner } = await import("../native-access");
+  const { nativeAccess, nativeAccessOwner, runNativeFullSearch } = await import("../native-access");
   const { bindNativeCrawlSource } = await import("../adapters/native-query-health");
   const adapter = await nativeAccess(store().db);
   if (adapter.status().idle)
     await withNativeWorkflow(new AbortController().signal, () => adapter.resumeForRun());
-  const current = await adapter.snapshot();
+  let current = await adapter.snapshot();
+  if (
+    origin === "manual" &&
+    (!current.listing || (current.webSearch && !current.listingCommitted)) &&
+    current.access === "normal" &&
+    current.authenticated === true &&
+    !current.loading &&
+    !adapter.status().stopped
+  ) {
+    await runNativeFullSearch(undefined, { handoffToCapture: true });
+    if (adapter.status().idle)
+      await withNativeWorkflow(new AbortController().signal, () => adapter.resumeForRun());
+    current = await adapter.snapshot();
+  }
+  const activeOrIdle = !adapter.status().stopped || adapter.status().idle;
+  if (
+    current.webSearch?.stage === "results" &&
+    !current.listing &&
+    current.access === "normal" &&
+    current.authenticated === true &&
+    !current.loading &&
+    activeOrIdle
+  )
+    throw new Error("已加载新版结果表格，但暂未读取到列表接口数据；请刷新页面后重试");
+  if (adapter.status().idle)
+    await withNativeWorkflow(new AbortController().signal, () => adapter.resumeForRun());
   if (
     !current.listing ||
+    (current.webSearch && !current.listingCommitted) ||
     current.access !== "normal" ||
     current.authenticated !== true ||
     current.loading ||
@@ -422,13 +461,15 @@ async function startNativeCrawl(
     control = new AbortController();
   if (!db.acquire(owner)) throw new Error("已有另一个本地服务正在采集");
   let source: ReturnType<typeof bindNativeCrawlSource>;
+  let crawlLease: CrawlLease;
   try {
+    crawlLease = db.crawlLease(owner);
     source = bindNativeCrawlSource(
       adapter,
       officialGovernor(db.db),
       nativeAccessOwner(),
       control.signal,
-      db.crawlLease(owner),
+      crawlLease,
       current,
     );
   } catch (error) {
@@ -451,7 +492,11 @@ async function startNativeCrawl(
     failed: 0,
   };
   const startedAt = Date.now();
-  const failureBudget = createCaptureFailureBudget();
+  const watch = options.watch ?? !options.backfillOnly;
+  // In continuous mode the watcher already stops on access, binding or other
+  // run failures. Incomplete detail records keep their failed version and do
+  // not consume a global failure budget.
+  const failureBudget = watch ? undefined : createCaptureFailureBudget();
   const lease = setInterval(() => {
     try {
       if (!db.acquire(owner)) control.abort(new Error("采集租约已失效"));
@@ -469,7 +514,7 @@ async function startNativeCrawl(
           (update) => {
             const captured = (update.saved || 0) > cache.status.saved;
             cache.status = { ...cache.status, ...update };
-            const failure = failureBudget(update);
+            const failure = failureBudget?.(update);
             if (failure && !control.signal.aborted) control.abort(failure);
             if (captured) {
               void import("../analysis/controller")
@@ -479,7 +524,7 @@ async function startNativeCrawl(
                 );
             }
           },
-          { ...options, concurrency: 1, watch: options.watch ?? !options.backfillOnly },
+          { ...options, concurrency: 1, watch },
         ),
       ),
     )
@@ -514,7 +559,7 @@ async function startNativeCrawl(
       }
     })
     .then(() => crawlStatus());
-  const activity = { origin, startedAt, completion };
+  const activity = { origin, startedAt, completion, lease: crawlLease };
   cache.activeRun = activity;
   return { status: crawlStatus(), started: true, activity };
 }

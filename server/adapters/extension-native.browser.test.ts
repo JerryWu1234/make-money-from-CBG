@@ -15,7 +15,12 @@ afterAll(async () => {
 });
 const script = (name: string) =>
   readFileSync(new URL(`../../extension/cbg-access/${name}`, import.meta.url), "utf8");
-async function fixture(body: string, query = "act=show_overall_search_equip") {
+async function fixture(
+  body: string,
+  query = "act=show_overall_search_equip",
+  pathname = "/cgi-bin/equipquery.py",
+  bind = true,
+) {
   const page = await browser.newPage();
   await page.route("**/*", (route) =>
     route.fulfill({
@@ -23,7 +28,7 @@ async function fixture(body: string, query = "act=show_overall_search_equip") {
       body: `<!doctype html><html><body>${body}</body></html>`,
     }),
   );
-  await page.goto(`https://xyq.cbg.163.com/cgi-bin/equipquery.py?${query}`);
+  await page.goto(`https://xyq.cbg.163.com${pathname}${query ? `?${query}` : ""}`);
   await page.evaluate(() => {
     const g = window as unknown as Record<string, any>;
     g.__snapshots = [];
@@ -42,12 +47,13 @@ async function fixture(body: string, query = "act=show_overall_search_equip") {
   await page.addScriptTag({ content: script("market-rules.js") });
   await page.addScriptTag({ content: script("pet-product-observation.js") });
   await page.addScriptTag({ content: script("isolated.js") });
-  await page.evaluate(async () => {
-    const g = window as unknown as Record<string, any>;
-    g.__bound = await new Promise((resolve) =>
-      g.__listeners[0]({ kind: "bind" }, { id: "test-extension" }, resolve),
-    );
-  });
+  if (bind)
+    await page.evaluate(async () => {
+      const g = window as unknown as Record<string, any>;
+      g.__bound = await new Promise((resolve) =>
+        g.__listeners[0]({ kind: "bind" }, { id: "test-extension" }, resolve),
+      );
+    });
   await page.bringToFront();
   return page;
 }
@@ -79,6 +85,75 @@ async function prepare(
   );
 }
 describe("isolated extension observation and semantic targeting", () => {
+  it("only locates an unnamed item when the current official image is in the pet accessory slot", async () => {
+    const page = await fixture(
+      `<section id="role_info_box">
+        <div id="RolePetShipin"><img width="48" height="48" data_equip_type="99901" data_equip_name=""></div>
+        <div id="DifferentEquipment"><img width="48" height="48" data_equip_type="99901" data_equip_name=""></div>
+      </section>`,
+      "",
+      "/web/equip/1/fixture",
+    );
+    try {
+      const accessory = {
+        kind: "inspect-item",
+        index: 0,
+        modelId: "99901",
+        name: "",
+        location: "RolePetShipin",
+      };
+      expect(await prepare(page, accessory, "accessory")).toMatchObject({
+        ok: true,
+        proof: { semantic: accessory, control: { tagName: "IMG" } },
+      });
+      expect(
+        await prepare(page, { ...accessory, index: 1, location: "DifferentEquipment" }, "unowned"),
+      ).toMatchObject({ ok: false, error: "stale:item-identity" });
+    } finally {
+      await page.close();
+    }
+  });
+
+  it("keeps a detail response loaded before the new tab binds without publishing it early", async () => {
+    const page = await fixture("", "", "/web/equip/1018/sc-0001", false);
+    try {
+      await page.route("**/cgi/api/get_equip_detail?**", (route) =>
+        route.fulfill({
+          json: {
+            data: {
+              equip: {
+                eid: "role-eid",
+                serverid: 1018,
+                game_ordersn: "sc-0001",
+                equip_status: 3,
+              },
+            },
+          },
+        }),
+      );
+      await page.addScriptTag({ content: script("main.js") });
+      await page.evaluate(() =>
+        fetch("/cgi/api/get_equip_detail?serverid=1018&eid=role-eid").then((r) => r.json()),
+      );
+      const observed = () =>
+        page.evaluate(() => {
+          const g = window as unknown as {
+            __snapshots: { payload: { productIdentity?: unknown } }[];
+          };
+          return g.__snapshots.at(-1)?.payload.productIdentity;
+        });
+      expect(await observed()).toBeUndefined();
+      await page.evaluate(async () => {
+        const g = window as unknown as Record<string, any>;
+        await new Promise((resolve) =>
+          g.__listeners[0]({ kind: "bind" }, { id: "test-extension" }, resolve),
+        );
+      });
+      await expect.poll(observed).toEqual({ serverId: "1018", eid: "role-eid" });
+    } finally {
+      await page.close();
+    }
+  });
   it("resolves actual public market controls while rejecting a different sensitive control", async () => {
     const page = await fixture(
       '<input id="txt_damage" aria-label="伤害" value="100"><input id="password" type="password"><button id="btn_equip_search">搜索</button>',
@@ -433,6 +508,380 @@ describe("isolated extension observation and semantic targeting", () => {
       expect(
         await page.evaluate(() => (window as unknown as Record<string, any>).__logoutCalls),
       ).toBe(0);
+    } finally {
+      await page.close();
+    }
+  });
+  it.each([
+    {
+      name: "logged-in /web/ user header with arrow",
+      html: `<style>.caption_bsk6o{display:flex;align-items:center}.arrow_S8jJi{width:0;height:0;border-top:4px solid #fff;border-left:4px solid transparent;border-right:4px solid transparent;overflow:hidden}</style><span class="caption_bsk6o flex items-center"><div class="menuTitle_yxeWz flex"><div><div class="name_qE4vi max-w-28 truncate">测试角色</div><div class="server_SVsuG">测试大区-测试服务器</div></div></div><i class="arrow_S8jJi"></i></span>`,
+      expectedAuthenticated: true,
+      expectedAccess: "normal",
+    },
+    {
+      name: "open /web/ user dropdown logout control",
+      html: `<div class="menuDetail_fzpQV"><a class="logout_nBovb" stat="cid:head_user_1;text:ET_"> 退出 </a></div>`,
+      expectedAuthenticated: true,
+      expectedAccess: "normal",
+    },
+    {
+      name: "guest /web/ header shows logged out",
+      html: `<span class="caption_bsk6o flex items-center"><div class="menuTitle_yxeWz flex"><div><div class="name_qE4vi">您好，游客</div><div><a href="/web/show_login"> 登录 </a></div></div></div></span>`,
+      expectedAuthenticated: false,
+      expectedAccess: "login",
+    },
+    {
+      name: "header login link shows logged out",
+      html: `<a href="/web/show_login" stat="cid:header_login;text:ET_"> 登录 </a>`,
+      expectedAuthenticated: false,
+      expectedAccess: "login",
+    },
+    {
+      name: "hidden /web/ user header stays unknown",
+      html: `<span class="caption_bsk6o flex items-center" style="display:none"><div class="menuTitle_yxeWz flex"><div><div class="name_qE4vi">测试角色</div></div></div><i class="arrow_S8jJi"></i></span>`,
+      expectedAuthenticated: undefined,
+      expectedAccess: "normal",
+    },
+    {
+      name: "wrapped login takes precedence over stale logged-in header",
+      query: "owurl=%2Fcgi-bin%2Flogin.py%3F",
+      html: `<div class="menuDetail_fzpQV"><a class="logout_nBovb" stat="cid:head_user_1;text:ET_">退出</a></div>`,
+      expectedAuthenticated: false,
+      expectedAccess: "login",
+    },
+    {
+      name: "unrelated homepage redirect stays unknown",
+      query: "owurl=%2Fcgi-bin%2Fequipquery.py",
+      html: `<main>首页</main>`,
+      expectedAuthenticated: undefined,
+      expectedAccess: "normal",
+    },
+    {
+      name: "missing /web/ header stays unknown",
+      html: `<main>首页</main>`,
+      expectedAuthenticated: undefined,
+      expectedAccess: "normal",
+    },
+  ])("detects /web/ HTML login state without API calls: $name", async (test) => {
+    const page = await fixture(test.html, test.query ?? "", "/web/");
+    try {
+      await page.addScriptTag({ content: script("main.js") });
+      await expect
+        .poll(() =>
+          page.evaluate(
+            () => (window as unknown as { __snapshots: any[] }).__snapshots.at(-1)?.payload.loading,
+          ),
+        )
+        .toBe(false);
+      const snapshot = await page.evaluate(
+        () => (window as unknown as { __snapshots: any[] }).__snapshots.at(-1)?.payload,
+      );
+      expect(snapshot.authenticated).toBe(test.expectedAuthenticated);
+      expect(snapshot.access).toBe(test.expectedAccess);
+    } finally {
+      await page.close();
+    }
+  });
+  it("locates /web/ nav and submit 全服搜索 buttons and observes result table transitions", async () => {
+    const page = await fixture(
+      `<div class="nav-main_u_s4q"><a href="javascript:;"><span>全服搜索</span></a></div>`,
+      "",
+      "/web/",
+    );
+    try {
+      await page.addScriptTag({ content: script("main.js") });
+      await expect
+        .poll(() =>
+          page.evaluate(
+            () => (window as unknown as { __snapshots: any[] }).__snapshots.at(-1)?.payload.loading,
+          ),
+        )
+        .toBe(false);
+      expect(
+        await page.evaluate(
+          () => (window as unknown as { __snapshots: any[] }).__snapshots.at(-1)?.payload.webSearch,
+        ),
+      ).toEqual({
+        stage: "home",
+        hasNavButton: true,
+        hasSubmitButton: false,
+        resultCount: 0,
+      });
+      const navPrepared = await prepare(page, { kind: "query", stage: "web-nav" }, "nav-action");
+      expect(navPrepared.ok).toBe(true);
+      expect(navPrepared.proof.control.label).toBe("全服搜索");
+
+      await page.evaluate(() => {
+        history.pushState(
+          null,
+          "",
+          "/web/advance/search?search_type=overall_search_role&act=recommd_by_role",
+        );
+        const btn = document.createElement("button");
+        btn.setAttribute("stat", "cid:overall_btn_search");
+        btn.textContent = " 全服搜索 ";
+        document.body.append(btn);
+        for (const label of ["3年以上", "1到3年", "1年内"]) {
+          const option = document.createElement("div");
+          option.className = "cbg-ui-multi-select-item";
+          option.textContent = label;
+          document.body.append(option);
+        }
+      });
+      await page.evaluate(async () => {
+        const g = window as unknown as Record<string, any>;
+        g.__bound = await new Promise((resolve) =>
+          g.__listeners[0]({ kind: "bind" }, { id: "test-extension" }, resolve),
+        );
+      });
+      await expect
+        .poll(() =>
+          page.evaluate(
+            () =>
+              (window as unknown as { __snapshots: any[] }).__snapshots.at(-1)?.payload.webSearch
+                ?.stage,
+          ),
+        )
+        .toBe("form");
+      expect(
+        (await prepare(page, { kind: "query", stage: "web-submit" }, "unselected-submit")).ok,
+      ).toBe(false);
+      await page.locator(".cbg-ui-multi-select-item").evaluateAll((nodes) => {
+        for (const node of nodes) node.classList.add("cbg-ui-multi-select-item-on");
+      });
+      const submitPrepared = await prepare(
+        page,
+        { kind: "query", stage: "web-submit" },
+        "submit-action",
+      );
+      expect(submitPrepared.ok).toBe(true);
+      expect(submitPrepared.proof.control.label).toBe("全服搜索");
+
+      await page.evaluate(() => {
+        const table = document.createElement("table");
+        table.className = "cbg-dynamic-table";
+        table.innerHTML = "<tbody><tr><td>角色A</td></tr><tr><td>角色B</td></tr></tbody>";
+        document.body.append(table);
+      });
+      await expect
+        .poll(() =>
+          page.evaluate(
+            () =>
+              (window as unknown as { __snapshots: any[] }).__snapshots.at(-1)?.payload.webSearch,
+          ),
+        )
+        .toEqual({
+          stage: "results",
+          hasNavButton: true,
+          hasSubmitButton: true,
+          resultCount: 2,
+          serverAges: ["1", "2", "3"],
+        });
+    } finally {
+      await page.close();
+    }
+  });
+  it("matches web role rows to response identity without using row order", async () => {
+    const page = await fixture(
+      `<div class="cbg-ui-multi-select-item cbg-ui-multi-select-item-on">3年以上</div>
+      <div class="cbg-ui-multi-select-item cbg-ui-multi-select-item-on">1到3年</div>
+      <div class="cbg-ui-multi-select-item cbg-ui-multi-select-item-on">1年内</div>
+      <table class="cbg-dynamic-table">
+        <thead><tr><th>头像</th><th>门派</th><th>等级</th><th>价格</th><th>服务器</th></tr></thead>
+        <tbody><tr><td><div class="product-item-thumb">头像甲</div></td><td>大唐官府</td><td>109</td><td>¥100.00</td><td>甲区<br>甲服</td></tr>
+        <tr><td><div class="product-item-thumb">头像乙</div></td><td>化生寺</td><td>175</td><td>¥200.00</td><td>乙区<br>乙服</td></tr></tbody>
+      </table>`,
+      "search_type=overall_search_role&act=recommd_by_role",
+      "/web/advance/search",
+    );
+    try {
+      await page.evaluate(() => {
+        const g = window as unknown as Record<string, unknown>;
+        g.QueryArgs = { page: 1, order_by: "recommd", server_type: "3,1,2" };
+        g.QueryResult = [
+          {
+            eid: "second",
+            serverid: 22,
+            game_ordersn: "b",
+            equip_type_name: "化生寺",
+            equip_level: 175,
+            price: 20000,
+            server_name: "乙服",
+          },
+          {
+            eid: "first",
+            serverid: 11,
+            game_ordersn: "a",
+            equip_type_name: "大唐官府",
+            equip_level: 109,
+            price: 10000,
+            server_name: "甲服",
+          },
+        ];
+      });
+      await page.addScriptTag({ content: script("main.js") });
+      const latest = () =>
+        page.evaluate(() => {
+          const g = window as unknown as {
+            __snapshots: {
+              payload: {
+                listing?: { items: { attrs: Record<string, string> }[] };
+                listingCommitted: boolean;
+              };
+            }[];
+          };
+          const snapshot = g.__snapshots.at(-1)?.payload;
+          return {
+            committed: snapshot?.listingCommitted,
+            ids: snapshot?.listing?.items.map((item) => item.attrs.data_eid),
+          };
+        });
+      await expect.poll(latest).toEqual({ committed: true, ids: ["first", "second"] });
+      const thumbnail = await prepare(page, {
+        kind: "listing-detail",
+        serverId: "11",
+        eid: "first",
+      });
+      expect(thumbnail.ok).toBe(true);
+      expect(thumbnail.proof.href).toBeUndefined();
+      expect(thumbnail.proof.rowHints).toContain("甲服");
+      await page.evaluate(() => {
+        const spacer = document.createElement("a");
+        spacer.href = "#results";
+        spacer.style.display = "block";
+        spacer.style.height = "2000px";
+        document.body.append(spacer);
+        window.scrollTo(0, 900);
+      });
+      const scroll = await prepare(
+        page,
+        {
+          kind: "scroll",
+          deltaY: -900,
+          toward: { kind: "listing-detail", serverId: "11", eid: "first" },
+        },
+        "list-scroll",
+      );
+      expect(scroll).toMatchObject({
+        ok: true,
+        proof: { scrollTarget: { rootRoleList: true, hasThumb: true } },
+      });
+      expect(scroll.proof.scrollTarget.rect.y).toBeLessThan(0);
+      await page.evaluate(() => {
+        const table = document.querySelector<HTMLTableElement>("table.cbg-dynamic-table")!;
+        const container = document.createElement("section");
+        container.style.cssText =
+          "position:fixed;top:24px;left:22px;width:400px;height:220px;overflow-y:auto";
+        table.replaceWith(container);
+        const spacer = document.createElement("a");
+        spacer.href = "#results";
+        spacer.style.cssText = "display:block;height:1200px";
+        container.append(table, spacer);
+        container.scrollTop = 600;
+      });
+      const nestedScroll = await prepare(
+        page,
+        {
+          kind: "scroll",
+          deltaY: -600,
+          toward: { kind: "listing-detail", serverId: "11", eid: "first" },
+        },
+        "nested-list-scroll",
+      );
+      expect(nestedScroll).toMatchObject({
+        ok: true,
+        proof: { scrollTarget: { rootRoleList: true, hasThumb: true } },
+      });
+      expect(nestedScroll.proof.rect).toMatchObject({ x: 214, y: 126 });
+      await page
+        .locator("tbody td")
+        .nth(3)
+        .evaluate((cell) => {
+          cell.textContent = "¥199.00";
+        });
+      await expect.poll(latest).toEqual({ committed: false, ids: undefined });
+    } finally {
+      await page.close();
+    }
+  });
+  it("uses the visible row's observed product number when display fields collide", async () => {
+    const page = await fixture(
+      `<div class="cbg-ui-multi-select-item cbg-ui-multi-select-item-on">3年以上</div>
+      <div class="cbg-ui-multi-select-item cbg-ui-multi-select-item-on">1到3年</div>
+      <div class="cbg-ui-multi-select-item cbg-ui-multi-select-item-on">1年内</div>
+      <table class="cbg-dynamic-table">
+        <thead><tr><th>门派</th><th>等级</th><th>价格</th><th>服务器</th><th>出售剩余时间</th></tr></thead>
+        <tbody><tr><td>方寸山</td><td>109</td><td>¥100.00</td><td>甲服</td><td>1天</td></tr>
+        <tr><td>方寸山</td><td>109</td><td>¥100.00</td><td>甲服</td><td>1天</td></tr></tbody>
+      </table>`,
+      "search_type=overall_search_role&act=recommd_by_role",
+      "/web/advance/search",
+    );
+    try {
+      const base = {
+        serverid: 11,
+        equip_type_name: "方寸山",
+        equip_level: 109,
+        price: 10000,
+        server_name: "甲服",
+      };
+      await page.route("**/cgi-bin/recommend.py?**", (route) =>
+        route.fulfill({
+          json: {
+            status: 1,
+            role_equip_desc: "x".repeat(2_110_000),
+            equip_list: [
+              { ...base, eid: "second", game_ordersn: "role-b" },
+              { ...base, eid: "first", game_ordersn: "role-a" },
+            ],
+          },
+        }),
+      );
+      await page.evaluate(() => {
+        document.querySelectorAll("tbody tr").forEach((row, index) => {
+          Object.defineProperty(row, "--exposure-log-data--", {
+            value: JSON.stringify({
+              equip_serverid: 11,
+              game_ordersn: index ? "role-b" : "role-a",
+            }),
+          });
+        });
+      });
+      await page.addScriptTag({ content: script("main.js") });
+      await expect
+        .poll(() =>
+          page.evaluate(
+            () =>
+              !!(window as unknown as Record<string, any>).__snapshots.at(-1)?.payload.webSearch,
+          ),
+        )
+        .toBe(true);
+      await page.evaluate(
+        () =>
+          new Promise<void>((resolve, reject) => {
+            const request = new XMLHttpRequest();
+            request.open(
+              "GET",
+              "/cgi-bin/recommend.py?search_type=overall_search_role&server_type=1,2,3&page=1",
+            );
+            request.onload = () => resolve();
+            request.onerror = () => reject(new Error("mock role request failed"));
+            request.send();
+          }),
+      );
+      await expect
+        .poll(() =>
+          page.evaluate(() => {
+            const current = (window as unknown as Record<string, any>).__snapshots.at(-1)?.payload;
+            return current?.listingCommitted
+              ? current.listing.items.map(
+                  (item: { attrs: Record<string, string> }) => item.attrs.data_eid,
+                )
+              : [];
+          }),
+        )
+        .toEqual(["first", "second"]);
     } finally {
       await page.close();
     }

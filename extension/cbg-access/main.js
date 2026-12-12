@@ -10,6 +10,8 @@
     cache = new Map(),
     usedOptions = new WeakMap();
   let active = false,
+    prebindingDetail = false,
+    prebindTimer = null,
     generation = 0,
     readSequence = 0,
     eventSequence = 0,
@@ -22,7 +24,14 @@
   let ajaxInstalled = false,
     lastRender = "",
     lastRenderAt = 0,
-    bindingToken = null;
+    bindingToken = null,
+    webList = null,
+    webListRequest = 0,
+    webEquip = null,
+    webEquipDesc = "",
+    webEquipDescIdentity = "",
+    webEquipPath = "",
+    webDetailEvidence = {};
   const safe = (fn) => {
     try {
       return fn();
@@ -30,7 +39,10 @@
       /* Observation cannot change website behavior. */
     }
   };
-  const live = (epoch) => active && epoch === generation;
+  const live = (epoch) => (active || prebindingDetail) && epoch === generation;
+  const isWebDetail = () => /^\/web\/equip\/\d+\/[^/?#]+$/.test(location.pathname);
+  const isDetailEndpoint = (path) =>
+    path === "/cgi/api/get_equip_detail" || path === "/cgi/api/get_equip_desc";
   const plain = (value) =>
     JSON.parse(
       JSON.stringify(value, (name, item) =>
@@ -41,7 +53,7 @@
     );
   const emit = (value, epoch = generation) =>
     safe(() => {
-      if (!live(epoch)) return;
+      if (!live(epoch) || !bindingToken) return;
       if (["fetch", "xhr", "jsonp"].includes(value.kind) && !value.observedAt)
         value = { ...value, observedAt: new Date().toISOString() };
       if (["fetch", "xhr", "jsonp"].includes(value.kind) && !value.eventId)
@@ -77,6 +89,35 @@
   };
   // List consumers need row identity and listing timestamps, not detail descriptions.
   // Preserve every supported row; an unsupported result is absent, never a partial/empty proof.
+  const MAX_NETWORK_BYTES = 2000000;
+  const MAX_WEB_ROLE_LIST_BYTES = 8 * 1024 * 1024;
+  const parseWebSearchParams = (urlString) => {
+    try {
+      const u = new URL(urlString, location.href);
+      const args = {};
+      for (const [k, v] of u.searchParams.entries()) {
+        if (
+          [
+            "_",
+            "callback",
+            "page_session_id",
+            "anonymous_query",
+            "exter",
+            "referer",
+            "client_type",
+          ].includes(k) ||
+          /cookie|token|password|fingerprint|authorization|session|signature|^fp$|^sign$|^urs$/i.test(
+            k,
+          )
+        )
+          continue;
+        args[k] = k === "page" && /^\d+$/.test(v) ? Number(v) : v;
+      }
+      return args;
+    } catch {
+      return undefined;
+    }
+  };
   const listingRows = (value) =>
     safe(() => {
       if (!Array.isArray(value) || value.length > 1000) return undefined;
@@ -94,9 +135,28 @@
           "serverid",
           "serverId",
           "server_name",
+          "area_name",
           "selling_time",
           "create_time",
           "expire_time",
+          "price",
+          "equip_type_name",
+          "equip_name",
+          "equip_level",
+          "expt_gongji",
+          "max_expt_gongji",
+          "expt_fangyu",
+          "max_expt_fangyu",
+          "expt_fashu",
+          "max_expt_fashu",
+          "expt_kangfa",
+          "max_expt_kangfa",
+          "bb_expt_gongji",
+          "bb_expt_fangyu",
+          "bb_expt_fashu",
+          "bb_expt_kangfa",
+          "status",
+          "equip_status",
         ]) {
           const field = Object.getOwnPropertyDescriptor(row, name);
           if (!field || !("value" in field)) continue;
@@ -133,12 +193,169 @@
           "/cgi-bin/equipquery.py",
           "/cgi-bin/xyq_overall_search.py",
           "/cgi-bin/role_search.py",
+          "/cgi/api/get_equip_detail",
+          "/cgi/api/get_equip_desc",
         ].includes(u.pathname)
         ? u.pathname
         : null;
     } catch {
       return null;
     }
+  };
+  const beginWebRoleRequest = (path, rawUrl) => {
+    if (path !== "/cgi-bin/recommend.py" || location.pathname !== "/web/advance/search") return;
+    const args = parseWebSearchParams(rawUrl);
+    if (args?.search_type !== "overall_search_role") return;
+    webList = null;
+    scheduleRead(true);
+    return { id: ++webListRequest, args };
+  };
+  const detailRequest = (path, rawUrl) => {
+    if (!isWebDetail() || !isDetailEndpoint(path)) return;
+    const params = new URL(rawUrl, location.href).searchParams;
+    const serverId = params.get("serverid"),
+      eid = params.get("eid");
+    const valid = serverId === location.pathname.split("/")[3] && /^[\w-]+$/.test(eid || "");
+    webDetailEvidence[path] = { requested: true, valid };
+    if (!valid) return;
+    return { serverId, eid, key: `${serverId}:${eid}`, pathname: location.pathname };
+  };
+  const observeDetailResponse = async (path, request, response) => {
+    if (request.pathname !== location.pathname) return;
+    const evidence = webDetailEvidence[path];
+    evidence.httpStatus = response.status;
+    if (!response.ok || Number(response.headers.get("content-length") || 0) > MAX_NETWORK_BYTES)
+      return;
+    try {
+      const reader = response.clone().body?.getReader();
+      if (!reader) return;
+      const decoder = new TextDecoder();
+      let payload = "",
+        total = 0;
+      while (request.pathname === location.pathname) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        total += chunk.value.length;
+        if (total > MAX_NETWORK_BYTES) {
+          await reader.cancel();
+          return;
+        }
+        payload += decoder.decode(chunk.value, { stream: true });
+      }
+      if (request.pathname !== location.pathname) {
+        await reader.cancel();
+        return;
+      }
+      evidence.bodyRead = true;
+      const decoded = JSON.parse(payload + decoder.decode());
+      recordWebPayload(path, decoded, undefined, request);
+      scheduleRead(true);
+    } catch {
+      evidence.bodyUnavailable = true;
+    }
+  };
+  const recordWebPayload = (path, data, roleRequest, productRequest) => {
+    safe(() => {
+      if (!data || typeof data !== "object") return;
+      if (path === "/cgi-bin/recommend.py") {
+        if (roleRequest?.id !== webListRequest || location.pathname !== "/web/advance/search")
+          return;
+        const list = Array.isArray(data.equip_list)
+          ? data.equip_list
+          : Array.isArray(data.result)
+            ? data.result
+            : null;
+        if (!list || !(data.status === 0 || data.status === 1)) return;
+        let rows = list;
+        if (data.role_equip_desc && typeof window.parseRoleEquip === "function") {
+          const parsed = safe(() =>
+            window.parseRoleEquip(
+              data.role_equip_desc,
+              list.map((row) => ({ ...row })),
+            ),
+          );
+          if (Array.isArray(parsed)) rows = parsed;
+        }
+        const projected = listingRows(rows);
+        if (projected === undefined) return;
+        const queryArgs = roleRequest.args;
+        const curPage = Number(data.pager?.cur_page || queryArgs.page || 1);
+        const rawTotal = Number(data.pager?.total_pages || curPage || 1);
+        const totalPages = curPage <= 100 ? Math.min(rawTotal, 100) : rawTotal;
+        queryArgs.page = Number(queryArgs.page || curPage || 1);
+        queryArgs.order_by = String(queryArgs.order_by || "recommd");
+        webList = {
+          queryArgs,
+          queryResult: projected,
+          pager: { cur_page: curPage, total_pages: totalPages },
+        };
+        return;
+      }
+      if (!productRequest || productRequest.pathname !== location.pathname) return;
+      const payload = data.equip || data.equip_desc ? data : data.data;
+      webDetailEvidence[path] = {
+        ...webDetailEvidence[path],
+        response: true,
+        equip: !!payload?.equip,
+        description:
+          typeof payload?.equip_desc === "string" || typeof payload?.equip?.equip_desc === "string",
+        wrapped: payload === data.data && !!payload,
+      };
+      if (!payload || typeof payload !== "object") return;
+      if (
+        path === "/cgi/api/get_equip_detail" &&
+        payload.equip &&
+        typeof payload.equip === "object"
+      ) {
+        const eq = payload.equip;
+        if (
+          String(eq.eid ?? "") !== productRequest.eid ||
+          String(eq.server_id ?? eq.serverid ?? "") !== productRequest.serverId
+        )
+          return;
+        webDetailEvidence[path].identity = true;
+        if (typeof eq.equip_desc === "string" && eq.equip_desc) {
+          webEquipDesc = eq.equip_desc;
+          webEquipDescIdentity = productRequest.key;
+        }
+        webEquip = {
+          eid: String(eq.eid || ""),
+          server_id: String(eq.server_id ?? eq.serverid ?? ""),
+          serverid: String(eq.serverid ?? eq.server_id ?? ""),
+          server_name: eq.server_name,
+          area_name: eq.area_name,
+          game_ordersn: String(eq.game_ordersn || ""),
+          equip_level: eq.equip_level,
+          equip_type: eq.equip_type,
+          equip_name: eq.equip_name || eq.format_equip_name,
+          price: eq.price,
+          create_time: eq.create_time,
+          selling_time: eq.selling_time,
+          expire_time: eq.expire_time,
+          status: eq.status,
+          equip_status: eq.equip_status,
+          pass_fair_show: eq.pass_fair_show,
+          equip_desc_version: eq.equip_desc_version,
+        };
+        webEquipPath = location.pathname;
+        return;
+      }
+      if (
+        path === "/cgi/api/get_equip_desc" &&
+        typeof payload.equip_desc === "string" &&
+        payload.equip_desc
+      ) {
+        if (
+          !webEquip?.equip_desc_version ||
+          !payload.version ||
+          payload.version === webEquip.equip_desc_version
+        ) {
+          webEquipDesc = payload.equip_desc;
+          webEquipDescIdentity = productRequest.key;
+          webEquipPath = location.pathname;
+        }
+      }
+    });
   };
   const summary = (value) => {
     const ownValue = (object, name) => {
@@ -147,18 +364,22 @@
       return descriptor && "value" in descriptor ? descriptor.value : undefined;
     };
     const status = ownValue(value, "status"),
-      message = ownValue(value, "msg");
+      equipList = ownValue(value, "equip_list"),
+      result = ownValue(value, "result"),
+      msg = ownValue(value, "msg"),
+      message = Array.isArray(equipList) ? equipList : Array.isArray(result) ? result : msg;
     const count = Array.isArray(message) ? message.length : undefined;
+    const ok = Array.isArray(message) && (status === 0 || (status === 1 && !Array.isArray(msg)));
     const field = (value) =>
       ["string", "number"].includes(typeof value) && /^[\w-]{1,200}$/.test(String(value))
         ? String(value)
         : undefined;
     return {
       denial:
-        Number.isInteger(status) && typeof message === "string"
-          ? { status, msg: message.slice(0, 200) }
+        !ok && Number.isInteger(status) && typeof msg === "string"
+          ? { status, msg: msg.slice(0, 200) }
           : undefined,
-      success: status === 0 && Array.isArray(message),
+      success: ok,
       count,
       resultRows:
         Array.isArray(message) && count <= 1000
@@ -205,15 +426,29 @@
           const result = Reflect.apply(original, this, args);
           if (!live(epoch)) return result;
           safe(() => {
-            const path = endpoint(typeof args[0] === "string" ? args[0] : undefined);
+            const rawUrl = typeof args[0] === "string" ? args[0] : args[0]?.url;
+            const path = endpoint(rawUrl);
             if (!path || typeof result?.then !== "function") return;
+            if (prebindingDetail && (!isWebDetail() || !isDetailEndpoint(path))) return;
+            const roleRequest = beginWebRoleRequest(path, rawUrl);
+            const productRequest = detailRequest(path, rawUrl);
+            if (productRequest) {
+              // The original document owns its preload even if binding changes
+              // between fetch and response. Publish only after a live bind.
+              result.then(
+                (response) => observeDetailResponse(path, productRequest, response),
+                () => {},
+              );
+              return;
+            }
+            const byteLimit = roleRequest ? MAX_WEB_ROLE_LIST_BYTES : MAX_NETWORK_BYTES;
             result.then(
               (response) =>
                 safe(() => {
                   if (!live(epoch)) return;
                   emit({ kind: "fetch", endpoint: path, status: response.status }, epoch);
                   if (
-                    Number(response.headers.get("content-length") || 0) > 200000 ||
+                    Number(response.headers.get("content-length") || 0) > byteLimit ||
                     readers.size >= 16
                   )
                     return;
@@ -229,7 +464,7 @@
                         if (!live(epoch)) return;
                         if (next.done) break;
                         size += next.value.length;
-                        if (size > 200000) {
+                        if (size > byteLimit) {
                           await reader.cancel();
                           return;
                         }
@@ -242,16 +477,26 @@
                         bytes.set(chunk, at);
                         at += chunk.length;
                       }
+                      const parsed = JSON.parse(new TextDecoder().decode(bytes));
+                      recordWebPayload(path, parsed, roleRequest, productRequest);
+                      const reqParams =
+                        path === "/cgi-bin/recommend.py" ? parseWebSearchParams(rawUrl) : undefined;
                       emit(
                         {
                           kind: "fetch",
                           endpoint: path,
                           status: response.status,
-                          ...summary(JSON.parse(new TextDecoder().decode(bytes))),
+                          ...(reqParams
+                            ? {
+                                page: Number(reqParams.page || 1),
+                                orderBy: String(reqParams.order_by || ""),
+                              }
+                            : {}),
+                          ...summary(parsed),
                         },
                         epoch,
                       );
-                      scheduleRead();
+                      scheduleRead(true);
                     } catch {
                       /* Keep the original response untouched. */
                     } finally {
@@ -272,7 +517,11 @@
       (original) =>
         function (...args) {
           const result = Reflect.apply(original, this, args);
-          if (live(epoch)) safe(() => paths.set(this, endpoint(args[1])));
+          if (live(epoch))
+            safe(() => {
+              const rawUrl = typeof args[1] === "string" ? args[1] : "";
+              paths.set(this, { path: endpoint(rawUrl), rawUrl });
+            });
           return result;
         },
     );
@@ -284,8 +533,13 @@
           let cleanup;
           if (live(epoch))
             safe(() => {
-              const path = paths.get(this);
-              if (!path) return;
+              const meta = paths.get(this);
+              if (!meta?.path) return;
+              const { path, rawUrl } = meta;
+              if (prebindingDetail && (!isWebDetail() || !isDetailEndpoint(path))) return;
+              const roleRequest = beginWebRoleRequest(path, rawUrl);
+              const productRequest = detailRequest(path, rawUrl);
+              const byteLimit = roleRequest ? MAX_WEB_ROLE_LIST_BYTES : MAX_NETWORK_BYTES;
               const done = () => {
                 safe(() => {
                   if (!live(epoch)) return;
@@ -293,16 +547,30 @@
                   if (this.responseType === "json") data = this.response;
                   else if (
                     (!this.responseType || this.responseType === "text") &&
-                    this.responseText.length <= 200000
+                    this.responseText.length <= byteLimit
                   )
                     safe(() => {
                       data = JSON.parse(this.responseText);
                     });
+                  if (data !== undefined) recordWebPayload(path, data, roleRequest, productRequest);
+                  const reqParams =
+                    path === "/cgi-bin/recommend.py" ? parseWebSearchParams(rawUrl) : undefined;
                   emit(
-                    { kind: "xhr", endpoint: path, status: this.status, ...summary(data) },
+                    {
+                      kind: "xhr",
+                      endpoint: path,
+                      status: this.status,
+                      ...(reqParams
+                        ? {
+                            page: Number(reqParams.page || 1),
+                            orderBy: String(reqParams.order_by || ""),
+                          }
+                        : {}),
+                      ...summary(data),
+                    },
                     epoch,
                   );
-                  scheduleRead();
+                  scheduleRead(true);
                 });
                 cleanup();
               };
@@ -596,6 +864,59 @@
         globals.EquipInfo = EquipInfo;
       if (typeof equip !== "undefined" && equip && typeof equip === "object")
         globals.equip_info = equip;
+      if (location.pathname !== "/web/advance/search") webList = null;
+      if (webEquipPath && webEquipPath !== location.pathname) {
+        webEquip = null;
+        webEquipDesc = "";
+        webEquipDescIdentity = "";
+        webEquipPath = "";
+      }
+      if (webList) {
+        if (!globals.QueryArgs) globals.QueryArgs = webList.queryArgs;
+        if (globals.QueryResult === undefined && webList.queryResult !== undefined)
+          globals.QueryResult = webList.queryResult;
+        if (webList.pager) globals.webPager = webList.pager;
+        if (bindingToken)
+          for (const row of [
+            ...document.querySelectorAll("table.cbg-dynamic-table tbody tr"),
+          ].slice(0, 1000)) {
+            const metadata = Object.getOwnPropertyDescriptor(row, "--exposure-log-data--")?.value;
+            if (typeof metadata !== "string" || metadata.length > 4096) continue;
+            const value = safe(() => JSON.parse(metadata));
+            const serverId = String(value?.equip_serverid ?? "");
+            const ordersn = String(value?.game_ordersn ?? "");
+            if (!/^\d+$/.test(serverId) || !/^[\w-]{1,100}$/.test(ordersn)) continue;
+            row.dispatchEvent(
+              new CustomEvent("cbg-role-row-identity-v1", {
+                detail: JSON.stringify({ token: bindingToken, serverId, ordersn }),
+              }),
+            );
+          }
+      }
+      if (isWebDetail()) {
+        const segs = location.pathname.split("/").filter(Boolean);
+        const routeMatches =
+          webEquip &&
+          webEquipPath === location.pathname &&
+          segs[0] === "web" &&
+          segs[1] === "equip" &&
+          String(webEquip.server_id || webEquip.serverid) === segs[2] &&
+          (String(webEquip.game_ordersn) === segs[3] || String(webEquip.eid) === segs[3]);
+        const detailStatus = Number(webEquip?.status ?? webEquip?.equip_status ?? 2);
+        const roleBoxReady =
+          typeof window.decode_desc === "function" &&
+          typeof window.RoleInfoParser === "function" &&
+          !!webEquipDesc &&
+          webEquipDescIdentity === `${webEquip?.server_id}:${webEquip?.eid}` &&
+          !!document.querySelector?.("#role_info_box");
+        if (routeMatches && !globals.EquipInfo && (roleBoxReady || detailStatus !== 2))
+          globals.EquipInfo = webEquip;
+        globals.webDetailEvidence = {
+          ...webDetailEvidence,
+          routeMatches: !!routeMatches,
+          roleBoxReady,
+        };
+      }
       const info = globals.EquipInfo || globals.equip_info;
       const models = {};
       let resolver;
@@ -626,7 +947,9 @@
         if (records.length) models[modelId] = JSON.stringify({ modelId, records });
       }
       globals.modelMetadata = models;
-      const encoded = document.querySelector("#equip_desc_value, #pet_desc")?.value;
+      const encoded =
+        document.querySelector("#equip_desc_value, #pet_desc")?.value ||
+        (isWebDetail() && webEquipPath === location.pathname ? webEquipDesc : "");
       safe(() => {
         if (!encoded) return;
         const decoded =
@@ -825,6 +1148,9 @@
   }
   function stop() {
     active = false;
+    prebindingDetail = false;
+    clearTimeout(prebindTimer);
+    prebindTimer = null;
     generation++;
     readSequence++;
     clearInterval(timer);
@@ -846,16 +1172,22 @@
     lastRenderAt = 0;
   }
   function start(token) {
-    stop();
+    if (!prebindingDetail) stop();
+    else {
+      prebindingDetail = false;
+      clearTimeout(prebindTimer);
+      prebindTimer = null;
+    }
+    const hasNetworkObserver = own.size > 0;
     bindingToken = token;
     active = true;
-    generation++;
+    if (!hasNetworkObserver) generation++;
     usedActivations = new WeakSet();
     safe(() => {
       document.addEventListener("click", clicked, true);
       own.add(() => document.removeEventListener("click", clicked, true));
     });
-    safe(() => installNetwork(generation));
+    if (!hasNetworkObserver) safe(() => installNetwork(generation));
     timer = setInterval(() => read(), 1000);
     read(true);
   }
@@ -876,6 +1208,13 @@
   window.addEventListener("message", control);
   window.addEventListener("pagehide", stop);
   window[key] = { stop };
+  // A site-opened detail loads its seed responses before Chrome reports the
+  // document as ready to bind. Keep only the projected detail data in memory.
+  if (location.origin === "https://xyq.cbg.163.com" && isWebDetail()) {
+    prebindingDetail = true;
+    safe(() => installNetwork(++generation));
+    prebindTimer = setTimeout(stop, 15000);
+  }
   safe(() =>
     window.postMessage({ channel: "cbg-observer-control-v1", command: "ready" }, location.origin),
   );

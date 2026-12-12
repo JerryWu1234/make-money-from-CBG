@@ -664,7 +664,12 @@ export class AccessGovernor {
         (document.pageId === context.pageId && document.pageGeneration <= context.pageGeneration)
       )
         throw new AccessGateError("query_navigation_not_confirmed", "查询没有可迁移的本地导航确认");
-      const next = { ...context, ...document, actionId };
+      const next = {
+        ...context,
+        pageId: document.pageId,
+        pageGeneration: document.pageGeneration,
+        actionId,
+      };
       this.registerPageInside(next, now);
       this.contextInside(next, now);
       if (context.pageId !== next.pageId)

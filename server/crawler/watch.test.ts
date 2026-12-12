@@ -105,6 +105,96 @@ afterEach(() => {
 });
 
 describe("持续发现新号和历史详情共享采集池", () => {
+  it.each([true, false])(
+    "恢复时当前列表全部超窗只立即刷新一次，刷新后有新角色 %s",
+    async (hasNewRole) => {
+      vi.useFakeTimers();
+      const db = memory();
+      const stale = item(1, -4000);
+      const fresh = item(2);
+      const src = source([[stale]]);
+      src.detailFromCurrentList = true;
+      const page = await src.prepare();
+      src.refresh = vi.fn(async () => ({ ...page, items: hasNewRole ? [fresh] : [stale] }));
+      const control = new AbortController();
+      const run = watchCrawl(src, db, control.signal, vi.fn(), {
+        concurrency: 1,
+        headRefresh: { intervalSeconds: 180, random: false, listingAgeMinutes: 5 },
+      }).catch((error: unknown) => error);
+      try {
+        await flush();
+        expect(src.refresh).toHaveBeenCalledExactlyOnceWith("selling_time DESC");
+        expect(readSaved(db, stale.key)).toBeNull();
+        expect(readSaved(db, fresh.key)?.status).toBe(hasNewRole ? "complete" : undefined);
+        await vi.advanceTimersByTimeAsync(179_999);
+        expect(src.refresh).toHaveBeenCalledTimes(1);
+      } finally {
+        control.abort(new Error("暂停"));
+        await run;
+      }
+    },
+  );
+
+  it("从已打开的第二页恢复时先提交首页刷新，再采集新的列表", async () => {
+    const db = memory(),
+      fresh = item(1),
+      older = item(2, -4_000),
+      src = source([[fresh], [older]]),
+      control = new AbortController();
+    const [second, first] = await Promise.all([src.page(2), src.page(1)]);
+    src.prepare = vi.fn(async () => second);
+    src.refresh = vi.fn(async () => first);
+    const outcome = watchCrawl(src, db, control.signal, vi.fn(), {
+      concurrency: 1,
+      headRefresh: { intervalSeconds: 60, random: false, listingAgeMinutes: 5 },
+    }).catch((error: unknown) => error);
+    try {
+      await flush();
+      expect(src.refresh).toHaveBeenCalledExactlyOnceWith("selling_time DESC");
+      expect(readSaved(db, fresh.key)?.status).toBe("complete");
+      expect(readSaved(db, older.key)).toBeNull();
+    } finally {
+      control.abort(new Error("暂停"));
+      await outcome;
+    }
+  });
+
+  it("共用当前列表时等在途详情完成再刷新，并从新列表选下一条", async () => {
+    vi.useFakeTimers();
+    const db = memory();
+    const first = item(1),
+      old = item(2),
+      fresh = item(3, 1100);
+    const src = source([[first, old]]);
+    src.detailFromCurrentList = true;
+    const page = await src.prepare();
+    src.refresh = vi.fn(async () => ({ ...page, items: [fresh] }));
+    const active = holdDetails(src);
+    const control = new AbortController();
+    const outcome = watchCrawl(src, db, control.signal, vi.fn(), {
+      concurrency: 1,
+      headIntervalMs: 100,
+    }).catch((error: unknown) => error);
+    try {
+      await flush();
+      expect([...active.keys()]).toEqual([first.key]);
+      expect(readSaved(db, old.key)?.status).toBe("pending");
+      await vi.advanceTimersByTimeAsync(100);
+      await flush();
+      expect(src.refresh).not.toHaveBeenCalled();
+      active.get(first.key)!();
+      await flush();
+      expect(readSaved(db, first.key)?.status).toBe("complete");
+      expect(src.refresh).toHaveBeenCalledOnce();
+      expect([...active.keys()]).toEqual([fresh.key]);
+      expect(readSaved(db, old.key)?.status).toBe("pending");
+    } finally {
+      control.abort(new Error("暂停"));
+      active.forEach((release) => release());
+      await outcome;
+    }
+  });
+
   it.each(["complete", "pending", "failed", "unavailable"] as const)(
     "URL 已登记为 %s 时跳过悬停，保留原资料及未完成任务",
     async (status) => {

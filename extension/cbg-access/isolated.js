@@ -7,8 +7,10 @@
     business = [],
     revision = 0,
     lastUrl = location.href,
+    lastPath = location.pathname,
     lastFingerprint = "";
   const nodes = new Map();
+  let webRoleIdentities = new WeakMap();
   let stopped = true,
     observing = false,
     lifecycle = 0,
@@ -18,6 +20,7 @@
     lastSentAt = 0,
     pending = false,
     actionContext = null,
+    ownedDetailObservation = false,
     bindingContext = null,
     listCommitSequence = 0,
     lastListCommit = null,
@@ -53,6 +56,10 @@
     "玩家之家",
   ];
   function rootNode() {
+    if (location.pathname.startsWith("/web/equip/")) {
+      const root = document.querySelector("#role_info_box");
+      return visible(root) ? root.closest(".role-detail-info") || root : null;
+    }
     const first = [...document.querySelectorAll("a,li,span,button")].find(
       (el) => visible(el) && text(el) === MAIN_TABS[0],
     );
@@ -102,6 +109,26 @@
         container.getAttribute("data-equip-location") ||
         container.getAttribute("data_equip_location") ||
         container.id;
+    const skillRow = el.parentElement;
+    if (
+      !result.data_equip_level &&
+      ["school_skill", "life_skill_lists", "juqing_skill_lists"].includes(result.data_skill_type) &&
+      skillRow?.matches("#role_info_box :is(li, td)") &&
+      visible(skillRow)
+    ) {
+      const children = [...skillRow.children].filter(visible);
+      const [icon, level, name] = children;
+      const levelText = text(level);
+      if (
+        children.length === 3 &&
+        icon === el &&
+        level.matches("p") &&
+        name.matches("h5") &&
+        text(name) === result.data_equip_name &&
+        /^\d{1,3}$/.test(levelText)
+      )
+        result.data_visible_level = levelText;
+    }
     return result;
   }
   function trainingAttrs(anchor) {
@@ -180,18 +207,247 @@
     }
     return result;
   }
+  const WEB_SERVER_AGES = ["3", "2", "1"];
+  const WEB_SERVER_AGE_LABELS = {
+    3: "3年以上",
+    2: "1到3年",
+    1: "1年内",
+  };
+  const isWebAppPath = () => /^\/(?:$|web(?:\/|$))/.test(location.pathname);
+  const isWebLoginRedirect = () => {
+    if (!/^\/web\/?$/.test(location.pathname)) return false;
+    const paths = new URLSearchParams(location.search).getAll("owurl");
+    return paths.length === 1 && /^\/cgi-bin\/(?:show_login|login)\.py\??$/.test(paths[0]);
+  };
+  const isWebRoleSearch = () =>
+    location.pathname === "/web/advance/search" &&
+    new URLSearchParams(location.search).get("search_type") === "overall_search_role";
+  const normalizeWebAgeLabel = (value) =>
+    value
+      .replace(/\s/g, "")
+      .replace("1年以内服", "1年内")
+      .replace("1年内服", "1年内")
+      .replace("1年以内", "1年内")
+      .replace("1到3年服", "1到3年")
+      .replace("3年以上服", "3年以上");
+  const isWebOptionSelected = (el) =>
+    el.classList.contains("cbg-ui-multi-select-item-on") ||
+    el.classList.contains("on") ||
+    [...el.classList].some((name) => name.startsWith("on_"));
+  const findWebServerAgeButtons = (requireVisible, age) => {
+    const expected = WEB_SERVER_AGE_LABELS[age];
+    if (!expected) return [];
+    return [
+      ...document.querySelectorAll(
+        ".cbg-ui-multi-select-item, #server_type li, #server_type_panel li",
+      ),
+    ].filter(
+      (el) => (!requireVisible || visible(el)) && normalizeWebAgeLabel(text(el)) === expected,
+    );
+  };
+  const readWebServerAges = () => {
+    const options = WEB_SERVER_AGES.map((age) => findWebServerAgeButtons(true, age));
+    if (options.some((nodes) => nodes.length !== 1)) return undefined;
+    return WEB_SERVER_AGES.filter((_, index) => isWebOptionSelected(options[index][0])).sort();
+  };
+  const findWebNavButtons = (requireVisible) =>
+    [...document.querySelectorAll('[stat*="cid:nav_overall"] a, [class*="nav-main_"] a')].filter(
+      (el) => (!requireVisible || visible(el)) && text(el) === "全服搜索",
+    );
+  const findWebSubmitButtons = (requireVisible) =>
+    [...document.querySelectorAll('[stat*="cid:overall_btn_search"]')].filter(
+      (el) => (!requireVisible || visible(el)) && /全服搜索|搜索/.test(text(el) || el.value || ""),
+    );
   const entries = (root, section) =>
     !root
       ? []
       : [
           ...root.querySelectorAll(
             section === "pet"
-              ? 'img[data_idx][src*="/pets/small/"], img[data-idx][src*="/pets/small/"], [data-pet-id], #pet_list li, #summon_list li, .pet_list li'
+              ? '#RolePets img[data_idx], img[data_idx][src*="/pets/small/"]:not(#RoleSplitPets img), img[data-idx][src*="/pets/small/"]:not(#RoleSplitPets img), [data-pet-id], #pet_list li, #summon_list li, .pet_list li'
               : section === "mount"
                 ? "#RoleRiders img[data_idx]"
-                : "[data-child-id], .child_list li",
+                : "#RoleChilds img[data_idx], [data-child-id], .child_list li",
           ),
         ].filter(visible);
+  function entryPortrait(node, target) {
+    if (
+      target.kind !== "detail-entry" ||
+      !(node instanceof HTMLImageElement) ||
+      node.getAttribute("data_idx") !== String(target.index)
+    )
+      return;
+    const pet =
+      target.section === "pet" &&
+      /^https:\/\/cbg-xyq\.res\.netease\.com\/images\/pets\/small\/\d+\.gif$/.test(node.src);
+    const mount =
+      target.section === "mount" &&
+      node.closest("#RoleRiders") &&
+      /^https:\/\/cbg-xyq\.res\.netease\.com\/images\/riders\/\d+\.gif$/.test(node.src);
+    if (pet || mount) return { src: node.src, index: target.index };
+  }
+  function equipmentIcon(node, target) {
+    if (
+      target.kind !== "inspect-item" ||
+      !(node instanceof HTMLImageElement) ||
+      !/^\d+$/.test(target.modelId)
+    )
+      return;
+    const paths = [`equip/small/${target.modelId}.gif`, `fabao_new2/${target.modelId}.png`];
+    if (!paths.some((path) => node.src === `https://cbg-xyq.res.netease.com/images/${path}`))
+      return;
+    const name = attrs(node).data_equip_name;
+    if (name !== target.name) return;
+    const { x, y, width, height } = node.getBoundingClientRect();
+    return { src: node.src, modelId: target.modelId, name, rect: { x, y, width, height } };
+  }
+  const formatFenToYuan = (value) => {
+    const numeric = Number(value);
+    return Number.isFinite(numeric) &&
+      numeric > 0 &&
+      (typeof value === "number" || (typeof value === "string" && /^\d+$/.test(value)))
+      ? String(Math.round(numeric) / 100)
+      : "";
+  };
+  const webListingRows = (rawList) => {
+    const table = [...document.querySelectorAll("table.cbg-dynamic-table")].find(
+      (candidate) =>
+        visible(candidate) &&
+        ![...candidate.classList].some((name) => name.includes("dynamic-table-loading")),
+    );
+    if (!table) return [];
+    const trainingFields = ["攻修", "防修", "法修", "抗法"];
+    const headRow = [...table.querySelectorAll("thead tr")].at(-1);
+    const columnIndices = {};
+    if (headRow) {
+      let col = 0;
+      for (const th of headRow.cells) {
+        const title = text(th).replace(/\s/g, "");
+        const span = Math.max(1, th.colSpan || 1);
+        if (span === 1 && [...trainingFields, "门派", "等级", "价格", "服务器"].includes(title))
+          columnIndices[title] = col;
+        col += span;
+      }
+    }
+    const rawItems = Array.isArray(rawList) ? rawList : [];
+    const rows = [...table.querySelectorAll("tbody tr")].filter(
+      (row) =>
+        visible(row) &&
+        row.querySelector("td") &&
+        !row.querySelector(".cbg-dynamic-table-empty, .cbg-empty-icon") &&
+        !/没有符合条件|暂无/.test(text(row)),
+    );
+    const entries = [];
+    const used = new Set();
+    for (const row of rows) {
+      const identity = webRoleIdentities.get(row);
+      const cell = (label) => text(row.cells[columnIndices[label]]);
+      const displayedPrice = cell("价格")
+        .replaceAll(",", "")
+        .match(/^[¥￥]\s*(\d+(?:\.\d{1,2})?)$/);
+      const rawMatches = rawItems.filter((item) => {
+        if (
+          identity &&
+          (String(item.serverid ?? item.server_id ?? "") !== identity.serverId ||
+            item.game_ordersn !== identity.ordersn)
+        )
+          return false;
+        // The current SPA renders a clickable thumbnail without a product link.
+        // A row index cannot identify an item when the site inserts or filters rows.
+        return (
+          displayedPrice &&
+          Number(displayedPrice[1]) === Number(formatFenToYuan(item.price)) &&
+          cell("等级") === String(item.equip_level ?? "") &&
+          cell("门派") === item.equip_type_name &&
+          cell("服务器")
+            .split(/\s*\n\s*/)
+            .includes(item.server_name)
+        );
+      });
+      if (rawMatches.length !== 1 || used.has(rawMatches[0])) return [];
+      const [raw] = rawMatches;
+      used.add(raw);
+      const serverId = String(raw.serverid ?? raw.server_id ?? "");
+      const ordersn = String(raw.game_ordersn ?? "");
+      const eid = typeof raw.eid === "string" ? raw.eid : "";
+      if (!/^\d+$/.test(serverId) || !/^[\w-]+$/.test(eid) || !ordersn) return [];
+      const rowAttrs = {
+        data_serverid: serverId,
+        data_ordersn: ordersn,
+        data_eid: eid,
+        data_equip_name: String(raw.equip_type_name || raw.equip_name || ""),
+        data_server_name: String(raw.server_name || ""),
+        data_price: formatFenToYuan(raw.price),
+        data_selling_time: raw.selling_time !== undefined ? String(raw.selling_time) : "",
+        data_create_time: raw.create_time !== undefined ? String(raw.create_time) : "",
+      };
+      const exptKeys = [
+        ["攻修", "expt_gongji", "max_expt_gongji"],
+        ["防修", "expt_fangyu", "max_expt_fangyu"],
+        ["法修", "expt_fashu", "max_expt_fashu"],
+        ["抗法", "expt_kangfa", "max_expt_kangfa"],
+      ];
+      for (const [label, key, maxKey] of exptKeys) {
+        if (raw[key] !== undefined && raw[key] !== null) {
+          rowAttrs[label] =
+            raw[maxKey] !== undefined && raw[maxKey] !== null
+              ? `${raw[key]}/${raw[maxKey]}`
+              : String(raw[key]);
+        } else if (columnIndices[label] !== undefined && row.cells[columnIndices[label]]) {
+          const val = text(row.cells[columnIndices[label]]);
+          if (/^\d+(?:\s*\/\s*\d+)?$/.test(val)) rowAttrs[label] = val;
+        }
+      }
+      const thumbs = [...row.querySelectorAll(".product-item-thumb")].filter(visible);
+      const rowHints = [
+        raw.server_name,
+        raw.equip_type_name || raw.equip_name,
+        raw.equip_level !== undefined ? String(raw.equip_level) : "",
+      ]
+        .map((v) => String(v || "").trim())
+        .filter((v, idx, arr) => v.length > 0 && arr.indexOf(v) === idx);
+      entries.push({
+        row,
+        thumb: thumbs.length === 1 ? thumbs[0] : null,
+        rowHints,
+        serverId,
+        eid,
+        ordersn,
+        attrs: rowAttrs,
+        summary: null,
+        raw,
+      });
+    }
+    return entries;
+  };
+  const webSortHeaderOrders = () => {
+    const candidates = [
+      ...document.querySelectorAll(
+        'table.cbg-dynamic-table thead [stat*="cid:list_order"], table.cbg-dynamic-table thead th > div',
+      ),
+    ].filter(visible);
+    const headers = candidates.filter(
+      (node, index) =>
+        candidates.indexOf(node) === index &&
+        !candidates.some((other) => other !== node && other.contains(node)),
+    );
+    const mapOrder = (label) => {
+      const normalized = label.replace(/\s/g, "");
+      if (/^(?:综合排序|推荐排序)$/.test(normalized)) return "recommd";
+      if (/^等级$/.test(normalized)) return "equip_level DESC";
+      if (/^攻修$/.test(normalized)) return "expt_gongji DESC";
+      if (/^防修$/.test(normalized)) return "expt_fangyu DESC";
+      if (/^法修$/.test(normalized)) return "expt_fashu DESC";
+      if (/^抗法$/.test(normalized)) return "expt_kangfa DESC";
+      if (/^价格$/.test(normalized)) return "price ASC";
+      if (/^(?:出售)?剩余时间$/.test(normalized)) return "expire_time DESC";
+      if (/^收藏$/.test(normalized)) return "collect_num DESC";
+      return "";
+    };
+    return headers
+      .map((node) => ({ node, order: mapOrder(text(node)) }))
+      .filter((entry) => !!entry.order);
+  };
   const selected = (values) => {
     const found = values.findIndex(
       (el) =>
@@ -215,15 +471,22 @@
   function capture(force = false) {
     if (!observing || stopped || !allowed()) return;
     if (location.href !== lastUrl) {
+      const sameWebSearchRoute =
+        isWebAppPath() &&
+        location.pathname.startsWith("/web/advance/search") &&
+        lastPath === location.pathname;
       lastUrl = location.href;
+      lastPath = location.pathname;
       lastFingerprint = "";
-      generation++;
-      nodes.clear();
-      globals = {};
-      hasMainRender = false;
-      business = [];
-      marketAction = null;
-      marketRequests.clear();
+      if (!sameWebSearchRoute) {
+        generation++;
+        nodes.clear();
+        globals = {};
+        hasMainRender = false;
+        business = [];
+        marketAction = null;
+        marketRequests.clear();
+      }
     }
     const body = document.body?.innerText || "";
     const pager = text(document.querySelector("#pager_bar"));
@@ -516,9 +779,11 @@
       ? {
           ...globals.valuationSource,
           collectedAt: new Date().toISOString(),
-          askingPrice: text(root)
-            .match(/价格[：:]\s*[￥¥]\s*([\d,.]+)/)?.[1]
-            ?.replaceAll(",", ""),
+          askingPrice:
+            text(root)
+              .match(/价格[：:]\s*[￥¥]\s*([\d,.]+)/)?.[1]
+              ?.replaceAll(",", "") ||
+            (isWebAppPath() ? formatFenToYuan(globals.EquipInfo?.price) || undefined : undefined),
         }
       : undefined;
     let marketProduct;
@@ -542,6 +807,10 @@
         (match) => match[1],
       ),
     );
+    const webEquipStatus =
+      states.length === 0 && isWebAppPath() && globals.EquipInfo
+        ? Number(globals.EquipInfo.status ?? globals.EquipInfo.equip_status)
+        : NaN;
     const productState =
       states.length === 1
         ? ["已上架", "上架中"].includes(states[0])
@@ -549,10 +818,17 @@
           : /已下架|已售出|已删除|不存在/.test(states[0])
             ? "unavailable"
             : "unknown"
-        : "unknown";
+        : Number.isInteger(webEquipStatus)
+          ? webEquipStatus === 2
+            ? "selling"
+            : [0, 1, 3, 4, 5, 6, 7, 102, 701].includes(webEquipStatus)
+              ? "unavailable"
+              : "unknown"
+          : "unknown";
     const associated = nodes.get(actionContext?.actionId),
       targetRect = associated?.node?.isConnected ? associated.node.getBoundingClientRect() : null;
-    const hasLogout = [...document.querySelectorAll("a[href]")].some((node) => {
+    const isWebApp = isWebAppPath();
+    const hasLegacyLogout = [...document.querySelectorAll("a[href]")].some((node) => {
       if (!visible(node)) return false;
       let destination = node.getAttribute("href")?.trim() || "";
       if (/^javascript:/i.test(destination)) {
@@ -577,22 +853,141 @@
         return false;
       }
     });
-    const hasLogin = [
-      ...document.querySelectorAll('#loginContainer,#qrcode,input[type="password"]'),
-    ].some(visible);
+    const webUserTitles = isWebApp
+      ? [...document.querySelectorAll('[class*="menuTitle_"]')].filter(visible)
+      : [];
+    const hasWebLogout =
+      isWebApp &&
+      [...document.querySelectorAll('[stat*="cid:head_user_1"]')].some(
+        (node) => visible(node) && /^退出$/.test(text(node)),
+      );
+    const hasWebUser =
+      isWebApp &&
+      (hasWebLogout ||
+        webUserTitles.some((title) => {
+          const container = title.closest('[class*="caption_"], [class*="typeUserInfo_"]');
+          if (!container || ![...container.querySelectorAll('i[class*="arrow_"]')].some(visible))
+            return false;
+          return [...title.querySelectorAll('[class*="name_"]')].some((node) => {
+            const label = text(node);
+            return visible(node) && !!label && !/^(?:您好，)?游客$|^请?登录$/.test(label);
+          });
+        }));
+    const hasLogout = hasLegacyLogout || hasWebLogout;
+    const hasWebLogin =
+      isWebApp &&
+      (isWebLoginRedirect() ||
+        [...document.querySelectorAll('a[stat*="cid:header_login"]')].some(visible) ||
+        [...document.querySelectorAll('a[href*="/show_login"], a[href*="/web/login"]')].some(
+          (node) => visible(node) && /^(?:请)?登录$/.test(text(node)),
+        ) ||
+        webUserTitles.some(
+          (title) =>
+            [...title.querySelectorAll('[class*="name_"]')].some(
+              (node) => visible(node) && /^(?:您好，)?游客$/.test(text(node)),
+            ) ||
+            [...title.querySelectorAll("a, button")].some(
+              (node) => visible(node) && /^(?:请)?登录$/.test(text(node)),
+            ),
+        ));
+    const hasLogin =
+      [...document.querySelectorAll('#loginContainer,#qrcode,input[type="password"]')].some(
+        visible,
+      ) || hasWebLogin;
     const logoutCandidates = [...document.querySelectorAll('a[href*="logout" i]')];
     const authenticated =
       globals.authState === false || hasLogin
         ? false
-        : globals.authState === true && hasLogout
+        : (globals.authState === true && hasLogout) || (hasWebUser && globals.authState !== false)
           ? true
           : undefined;
+    const hasWebSearchPage = isWebRoleSearch();
+    const webNavMatches = isWebApp ? findWebNavButtons(true) : [];
+    const webSubmitMatches = hasWebSearchPage ? findWebSubmitButtons(true) : [];
+    const webTables = hasWebSearchPage
+      ? [...document.querySelectorAll("table.cbg-dynamic-table")].filter(
+          (table) =>
+            visible(table) &&
+            ![...table.classList].some((name) => name.includes("dynamic-table-loading")),
+        )
+      : [];
+    const webLoading =
+      hasWebSearchPage &&
+      [...document.querySelectorAll("table.cbg-dynamic-table")].some(
+        (table) =>
+          visible(table) &&
+          [...table.classList].some((name) => name.includes("dynamic-table-loading")),
+      );
+    const webEmpty =
+      hasWebSearchPage &&
+      webTables.some(
+        (table) =>
+          /没有符合条件|暂无/.test(text(table)) ||
+          !!table.querySelector(".cbg-dynamic-table-empty"),
+      );
+    const webPagerEl = hasWebSearchPage ? document.querySelector('[class*="pager_"]') : null;
+    const webPagerMatch = text(webPagerEl).match(/(\d+)\s*\/\s*(\d+)\s*页/);
+    const webPage = Number(
+      webPagerMatch?.[1] || globals.webPager?.cur_page || globals.QueryArgs?.page || 1,
+    );
+    const webTotalPages = Number(webPagerMatch?.[2] || globals.webPager?.total_pages || webPage);
+    const webRows = webTables.flatMap((table) =>
+      [...table.querySelectorAll("tbody tr")].filter(
+        (row) =>
+          visible(row) &&
+          row.querySelector("td") &&
+          !row.querySelector(".cbg-dynamic-table-empty, .cbg-empty-icon") &&
+          !/没有符合条件|暂无/.test(text(row)),
+      ),
+    );
+    const webServerAges = hasWebSearchPage ? readWebServerAges() : undefined;
+    const webSortOrders = hasWebSearchPage
+      ? webSortHeaderOrders().map((entry) => entry.order)
+      : undefined;
+    const webSearch = isWebApp
+      ? {
+          stage:
+            hasWebSearchPage && (webRows.length > 0 || webEmpty)
+              ? "results"
+              : webSubmitMatches.length === 1
+                ? "form"
+                : "home",
+          hasNavButton: webNavMatches.length === 1,
+          hasSubmitButton: webSubmitMatches.length === 1,
+          resultCount: webRows.length,
+          ...(webServerAges ? { serverAges: webServerAges } : {}),
+          ...(webSortOrders?.length ? { sortOrders: webSortOrders } : {}),
+        }
+      : undefined;
+    const webListingEntries =
+      hasMainRender && hasWebSearchPage && !marketSnapshot && Array.isArray(globals.QueryResult)
+        ? webListingRows(globals.QueryResult)
+        : [];
+    const webOrder = String(
+      globals.QueryArgs?.order_by ||
+        new URLSearchParams(location.search).get("order_by") ||
+        "recommd",
+    );
+    const effectiveQueryArgs =
+      hasWebSearchPage && globals.QueryArgs
+        ? {
+            ...globals.QueryArgs,
+            page: Number(globals.QueryArgs.page || webPage),
+            order_by: webOrder,
+          }
+        : globals.QueryArgs || {};
+    const webSubmittedAges = String(effectiveQueryArgs.server_type ?? "")
+      .split(",")
+      .sort()
+      .join(",");
+    const webAllAges = "1,2,3";
     const snapshot = {
       observerVersion: "1.1.1",
       authenticationEvidence: {
         mainRender: hasMainRender,
         serverAuth: globals.authState ?? null,
         logoutControl: hasLogout,
+        webUserControl: hasWebUser,
         loginSurface: hasLogin,
         logoutCandidates: logoutCandidates.length,
         visibleLogoutCandidates: logoutCandidates.filter(visible).length,
@@ -608,6 +1003,7 @@
       loading:
         !hasMainRender ||
         document.readyState !== "complete" ||
+        webLoading ||
         [
           ...document.querySelectorAll(
             ".loading, #loading, #LoadingCover, #LoadingImg, #loading_img",
@@ -619,10 +1015,7 @@
         ),
       ].some(visible)
         ? "verification"
-        : globals.authState === false ||
-            [...document.querySelectorAll("#loginContainer,#qrcode,input[type=password]")].some(
-              visible,
-            )
+        : globals.authState === false || hasLogin
           ? "login"
           : /系统繁忙|访问过于频繁|请求过于频繁/.test(body)
             ? "busy"
@@ -638,7 +1031,27 @@
               serverType: String(globals.QueryArgs?.server_type || ""),
               items,
             }
-          : undefined,
+          : hasMainRender &&
+              hasWebSearchPage &&
+              !marketSnapshot &&
+              webServerAges?.join(",") === webAllAges &&
+              webSubmittedAges === webAllAges &&
+              Array.isArray(globals.QueryResult) &&
+              (webListingEntries.length > 0 || webEmpty)
+            ? {
+                page: webPage,
+                totalPages: webTotalPages,
+                order: webOrder,
+                serverType: webSubmittedAges,
+                items: webListingEntries.map(
+                  ({ attrs: rowAttrs, summary: rowSummary, raw: rowRaw }) => ({
+                    attrs: rowAttrs,
+                    summary: rowSummary,
+                    raw: rowRaw,
+                  }),
+                ),
+              }
+            : undefined,
       productIdentity: identity
         ? {
             serverId: String(identity.server_id || identity.serverid || ""),
@@ -681,6 +1094,8 @@
       formValues,
       roleQueryControls,
       roleQueryDimensions,
+      webSearch,
+      ...(globals.webDetailEvidence ? { webDetailEvidence: globals.webDetailEvidence } : {}),
       valuationSource,
       wornEquipment: globals.wornEquipment,
       petProof,
@@ -702,18 +1117,19 @@
             },
           }
         : undefined,
-      empty: /没有符合条件/.test(text(document.querySelector("#query_result"))),
+      empty: /没有符合条件/.test(text(document.querySelector("#query_result"))) || webEmpty,
       business: business.slice(-12),
-      queryArgs: globals.QueryArgs || {},
+      queryArgs: effectiveQueryArgs,
       listingCommit: lastListCommit,
     };
+    const listedCount = snapshot.listing ? snapshot.listing.items.length : items.length;
     snapshot.listingCommitted =
       !!snapshot.listing &&
       !snapshot.loading &&
-      Number(globals.QueryArgs?.page || page) === page &&
+      Number(effectiveQueryArgs?.page || snapshot.listing.page) === snapshot.listing.page &&
       Array.isArray(globals.QueryResult) &&
-      globals.QueryResult.length === items.length &&
-      (items.length > 0 || snapshot.empty);
+      globals.QueryResult.length === listedCount &&
+      (listedCount > 0 || snapshot.empty);
     const fingerprint = JSON.stringify(snapshot, (name, value) =>
       ["observedAt", "receivedAt", "collectedAt", "revision"].includes(name) ? undefined : value,
     );
@@ -745,13 +1161,15 @@
       records.some((record) => {
         const element =
           record.target instanceof Element ? record.target : record.target.parentElement;
-        const sold = element?.closest("#soldList");
+        const sold = element?.closest("#soldList, table.cbg-dynamic-table");
         const rootReplaced =
           record.type === "childList" &&
           [...record.addedNodes].some(
             (node) =>
               node instanceof Element &&
-              (node.id === "soldList" || node.querySelector("#soldList")),
+              (node.id === "soldList" ||
+                node.classList?.contains("cbg-dynamic-table") ||
+                node.querySelector("#soldList, table.cbg-dynamic-table")),
           );
         return (
           rootReplaced ||
@@ -785,6 +1203,31 @@
       { channel: "cbg-observer-control-v1", command, token: observerToken, force },
       location.origin,
     );
+  const observeRoleIdentity = (event) => {
+    if (
+      !observing ||
+      stopped ||
+      !isWebRoleSearch() ||
+      !(event.target instanceof HTMLTableRowElement) ||
+      !event.target.closest("table.cbg-dynamic-table tbody") ||
+      typeof event.detail !== "string" ||
+      event.detail.length > 400
+    )
+      return;
+    try {
+      const { token, serverId, ordersn } = JSON.parse(event.detail);
+      if (
+        token === observerToken &&
+        typeof serverId === "string" &&
+        /^\d+$/.test(serverId) &&
+        typeof ordersn === "string" &&
+        /^[\w-]{1,100}$/.test(ordersn)
+      )
+        webRoleIdentities.set(event.target, { serverId, ordersn });
+    } catch {
+      /* The observer accepts only the projected row identity. */
+    }
+  };
   const passiveMessage = (event) => {
     if (
       event.source !== window ||
@@ -900,11 +1343,14 @@
     for (const name of ["input", "change", "scroll"])
       document.removeEventListener(name, changed, true);
     document.removeEventListener("click", trustedClick, true);
+    document.removeEventListener("cbg-role-row-identity-v1", observeRoleIdentity, true);
     window.removeEventListener("message", passiveMessage);
     nodes.clear();
     marketAction = null;
     marketRequests.clear();
+    webRoleIdentities = new WeakMap();
     actionContext = null;
+    ownedDetailObservation = false;
     if (token) mainControl("stop");
   }
   function start() {
@@ -922,6 +1368,7 @@
     for (const name of ["input", "change", "scroll"])
       document.addEventListener(name, changed, { capture: true, passive: true });
     document.addEventListener("click", trustedClick, true);
+    document.addEventListener("cbg-role-row-identity-v1", observeRoleIdentity, true);
     window.addEventListener("message", passiveMessage);
     observer.observe(document, {
       childList: true,
@@ -931,14 +1378,53 @@
     });
     mainControl("bind");
   }
+  function detailPointerRest() {
+    if (!location.pathname.startsWith("/web/equip/") || !document.querySelector("#role_info_box"))
+      return;
+    for (const x of [40, innerWidth - 40, 80, innerWidth - 80]) {
+      const y = innerHeight / 2;
+      const node = document.elementFromPoint(x, y);
+      if (
+        node?.matches("html, body, div, main, section") &&
+        !node.closest(
+          'a,button,[role="button"],[role="dialog"],[role="tooltip"],[id$="TipsBox"],[data_equip_name],.yidun_popup,.geetest_panel',
+        )
+      )
+        return { node, rect: { x: x - 3, y: y - 3, width: 6, height: 6 } };
+    }
+  }
+  function scrollContainer(node) {
+    for (
+      let element = node;
+      element && element !== document.scrollingElement;
+      element = element.parentElement
+    ) {
+      if (
+        /^(auto|scroll|overlay)$/.test(getComputedStyle(element).overflowY) &&
+        element.scrollHeight > element.clientHeight + 1
+      )
+        return element;
+    }
+    return document.scrollingElement;
+  }
   function select(plan) {
     const target = plan.target;
+    const one = (values) => {
+      const matches = values.filter(visible);
+      if (matches.length !== 1) throw new Error("unsupported:target-not-unique");
+      return matches[0];
+    };
+    if (target.kind === "dismiss-detail-tooltip") {
+      const rest = detailPointerRest();
+      if (!rest) throw new Error("unsupported:detail-pointer-rest");
+      return rest.node;
+    }
     if (target.kind === "scroll") {
       if (
         !target.toward ||
         target.toward.kind === "scroll" ||
         !Number.isFinite(target.deltaY) ||
-        Math.abs(target.deltaY) > Math.min(innerHeight * 0.65, 800) ||
+        Math.abs(target.deltaY) > Math.min(innerHeight * 2.7, 2800) ||
         Math.abs(target.deltaY) < 1
       )
         throw new Error("unsupported:unbounded-scroll");
@@ -948,12 +1434,28 @@
       const url = new URL(target.url);
       if (
         url.origin !== location.origin ||
-        !["/cgi-bin/equipquery.py", "/cgi-bin/xyq_overall_search.py"].includes(url.pathname)
+        ![
+          "/cgi-bin/equipquery.py",
+          "/cgi-bin/xyq_overall_search.py",
+          "/web/advance/search",
+          "/web/equip/list",
+        ].includes(url.pathname)
       )
         throw new Error("unsupported:return-url");
+      if (target.kind === "refresh-list" && location.pathname.startsWith("/web/advance/search"))
+        return one(findWebSubmitButtons(false));
+      if (target.kind === "return-to-list" && location.pathname.startsWith("/web/equip/")) {
+        const rest = detailPointerRest();
+        if (!rest) throw new Error("unsupported:return-source");
+        return rest.node;
+      }
       const root =
         rootNode() ||
-        document.querySelector(target.kind === "refresh-list" ? "#soldList" : "#info_panel");
+        document.querySelector(
+          target.kind === "refresh-list"
+            ? "#soldList, table.cbg-dynamic-table"
+            : "#info_panel, .role-detail-info, main",
+        );
       if (!root) throw new Error("unsupported:return-source");
       const node = [...root.querySelectorAll("a,button,li")].find(visible);
       if (!node) throw new Error("unsupported:return-proof");
@@ -964,12 +1466,13 @@
       (target.kind === "sort" && target.value.startsWith("初"))
     )
       return globalThis.__CBGMarketRules.select(target, globals);
-    const one = (values) => {
-      const matches = values.filter(visible);
-      if (matches.length !== 1) throw new Error("unsupported:target-not-unique");
-      return matches[0];
-    };
-    if (target.kind === "listing-detail")
+    if (target.kind === "listing-detail") {
+      if (isWebAppPath() && location.pathname.startsWith("/web/advance/search"))
+        return one(
+          webListingRows(globals.QueryResult)
+            .filter((entry) => entry.serverId === target.serverId && entry.eid === target.eid)
+            .flatMap((entry) => (entry.thumb ? [entry.thumb] : [])),
+        );
       return one(
         [
           ...document.querySelectorAll("#soldList a.soldImg[href], #search_result a.soldImg[href]"),
@@ -983,7 +1486,22 @@
           );
         }),
       );
+    }
     if (target.kind === "next-page") {
+      if (isWebAppPath() && location.pathname.startsWith("/web/advance/search")) {
+        const pagerMatch = text(document.querySelector('[class*="pager_"]')).match(
+          /(\d+)\s*\/\s*(\d+)\s*页/,
+        );
+        const current = Number(
+          pagerMatch?.[1] || globals.webPager?.cur_page || globals.QueryArgs?.page,
+        );
+        if (current !== target.currentPage) throw new Error("stale:page");
+        return one(
+          [...document.querySelectorAll('[class*="pager_"] li')].filter((el) =>
+            /^下一页$/.test(text(el)),
+          ),
+        );
+      }
       const current = Number(
         text(document.querySelector("#pager_bar")).match(/第\s*(\d+)\s*页/)?.[1] ||
           globals.QueryArgs?.page,
@@ -994,6 +1512,12 @@
       );
     }
     if (target.kind === "jump-page") {
+      if (isWebAppPath() && location.pathname.startsWith("/web/advance/search"))
+        return one(
+          [...document.querySelectorAll('[class*="pager_"] li')].filter(
+            (node) => visible(node) && text(node) === String(target.page),
+          ),
+        );
       const links = [...document.querySelectorAll("#pager_bar a")].filter(
         (node) => visible(node) && text(node) === String(target.page),
       );
@@ -1057,6 +1581,16 @@
       if (!node) throw new Error("stale:item");
       const a = attrs(node);
       if (
+        !target.name &&
+        !(
+          target.location === "RolePetShipin" &&
+          /^\d+$/.test(target.modelId) &&
+          node instanceof HTMLImageElement &&
+          node.closest("#RolePetShipin")
+        )
+      )
+        throw new Error("stale:item-identity");
+      if (
         (a.data_equip_name || a.alt || "") !== target.name ||
         (a.data_equip_type || "") !== target.modelId ||
         (a.data_equip_location || "") !== target.location
@@ -1064,7 +1598,24 @@
         throw new Error("stale:item-identity");
       return node;
     }
-    if (target.kind === "query")
+    if (target.kind === "query") {
+      if (target.stage === "web-nav") return one(findWebNavButtons(false));
+      if (target.stage === "web-server-age") {
+        if (!isWebRoleSearch()) throw new Error("stale:web-search-page");
+        return one(findWebServerAgeButtons(false, target.age));
+      }
+      if (target.stage === "web-submit") {
+        if (!isWebRoleSearch()) throw new Error("stale:web-search-page");
+        if (readWebServerAges()?.length !== WEB_SERVER_AGES.length)
+          throw new Error("stale:web-server-ages");
+        return one(findWebSubmitButtons(false));
+      }
+      if (isWebAppPath()) {
+        if (location.pathname.startsWith("/web/advance/search")) {
+          if (findWebSubmitButtons(false).length) return one(findWebSubmitButtons(false));
+        }
+        return one(findWebNavButtons(false));
+      }
       return one(
         [
           ...document.querySelectorAll(
@@ -1072,6 +1623,7 @@
           ),
         ].filter((el) => /搜|查/.test(text(el) || el.value || "")),
       );
+    }
     if (target.kind === "query-field") {
       if (
         !["price_min", "price_max", "level_min", "level_max"].includes(target.field) ||
@@ -1093,6 +1645,26 @@
       );
     }
     if (target.kind === "sort") {
+      if (isWebAppPath() && location.pathname.startsWith("/web/advance/search")) {
+        const expected =
+          target.value === "recommd"
+            ? "recommd"
+            : target.value === "expire_time DESC"
+              ? "expire_time DESC"
+              : target.value === "equip_level DESC"
+                ? "equip_level DESC"
+                : target.value === "collect_num DESC"
+                  ? "collect_num DESC"
+                  : target.value.startsWith("price ")
+                    ? "price ASC"
+                    : "";
+        if (!expected) throw new Error("unsupported:sort");
+        return one(
+          webSortHeaderOrders()
+            .filter((entry) => entry.order === expected)
+            .map((entry) => entry.node),
+        );
+      }
       if (
         !["selling_time DESC", "expire_time DESC", "price ASC", "price DESC"].includes(target.value)
       )
@@ -1109,6 +1681,30 @@
   }
   chrome.runtime.onMessage.addListener((message, sender, reply) => {
     if (sender.id !== chrome.runtime.id) return;
+    if (message.kind === "detail-document") {
+      reply({
+        sameDocument:
+          observing &&
+          !stopped &&
+          message.observerToken === observerToken &&
+          message.pageId === pageId &&
+          message.pageGeneration === generation,
+      });
+      return;
+    }
+    if (message.kind === "search-document") {
+      reply({
+        sameDocument:
+          observing &&
+          !stopped &&
+          isWebRoleSearch() &&
+          message.observerToken === observerToken &&
+          message.pageId === pageId &&
+          message.pageGeneration === generation &&
+          message.actionId === actionContext?.actionId,
+      });
+      return;
+    }
     if (["stop", "unbind"].includes(message.kind)) {
       if (message.observerToken !== undefined && message.observerToken !== observerToken) {
         reply({ ok: false, error: "stale-observer-token" });
@@ -1131,7 +1727,12 @@
       return;
     }
     if (message.kind === "bind") {
+      if (ownedDetailObservation && observing && !stopped && !message.context && !message.plan) {
+        reply({ pageId, pageGeneration: generation, observerToken });
+        return;
+      }
       start();
+      ownedDetailObservation = message.plan?.target?.kind === "listing-detail";
       if (message.context)
         bindingContext = {
           recoveryEpoch: message.context.recoveryEpoch,
@@ -1172,7 +1773,21 @@
         throw new Error("stale:page-or-focus");
       const node = select(plan),
         protectedSlider = globalThis.__CBGMarketRules?.sliderProof(plan.target, node, globals),
-        observedRect = protectedSlider?.rect || node.getBoundingClientRect();
+        fullRect =
+          (["dismiss-detail-tooltip", "return-to-list"].includes(plan.target.kind)
+            ? detailPointerRest()?.rect
+            : undefined) ||
+          protectedSlider?.rect ||
+          node.getBoundingClientRect();
+      let observedRect = fullRect;
+      if (entryPortrait(node, plan.target)) {
+        const top = Math.max(0, fullRect.y);
+        const bottom = Math.min(innerHeight, fullRect.y + fullRect.height);
+        const visibleHeight = bottom - top;
+        if (visibleHeight >= Math.max(16, fullRect.height * 0.4)) {
+          observedRect = { x: fullRect.x, y: top, width: fullRect.width, height: visibleHeight };
+        }
+      }
       if (message.kind === "locate") {
         if (
           observedRect.width <= 0 ||
@@ -1185,12 +1800,10 @@
           throw new Error("unsupported:target-size-or-horizontal-position");
         const needsScroll =
           observedRect.y < 0 || observedRect.y + observedRect.height > innerHeight;
+        const maxScrollStep = Math.min(innerHeight * 2.5, 2600);
         const deltaY = Math.max(
-          -Math.min(innerHeight * 0.6, 750),
-          Math.min(
-            Math.min(innerHeight * 0.6, 750),
-            observedRect.y + observedRect.height / 2 - innerHeight / 2,
-          ),
+          -maxScrollStep,
+          Math.min(maxScrollStep, observedRect.y + observedRect.height / 2 - innerHeight / 2),
         );
         reply({
           ok: true,
@@ -1208,15 +1821,89 @@
         return;
       }
       let rect = observedRect,
-        scrollTarget;
+        scrollTarget,
+        scrollAnchors;
       if (plan.target.kind === "scroll") {
-        const center = { x: innerWidth / 2, y: innerHeight / 2 },
+        const toward = plan.target.toward;
+        const pageScroller = document.scrollingElement;
+        const detailEntry =
+          toward.kind === "listing-detail"
+            ? webListingRows(globals.QueryResult).find(
+                (entry) =>
+                  entry.thumb === node &&
+                  entry.serverId === toward.serverId &&
+                  entry.eid === toward.eid,
+              )
+            : undefined;
+        const listTable = detailEntry?.row.closest("table.cbg-dynamic-table");
+        const listContainer = scrollContainer(node);
+        const roleListViewport =
+          isWebRoleSearch() &&
+          listContainer &&
+          (toward.kind === "refresh-list" ||
+            (listTable && (listContainer === pageScroller || listContainer.contains(listTable))))
+            ? listContainer === pageScroller
+              ? { left: 0, right: innerWidth, top: 0, bottom: innerHeight }
+              : listContainer.getBoundingClientRect()
+            : undefined;
+        const neutralAnchor = (at, allowLink = false) =>
+          at &&
+          !at.closest(
+            '.yidun_popup,.geetest_panel,[role="dialog"],[role="tooltip"],[id$="TipsBox"],input,textarea,select,button,[role="button"]',
+          ) &&
+          (allowLink || !at.closest("a"));
+        const listAnchor = roleListViewport
+          ? [0.5, 0.28, 0.72]
+              .flatMap((vertical) => {
+                const left = Math.max(0, roleListViewport.left);
+                const right = Math.min(innerWidth, roleListViewport.right);
+                const top = Math.max(0, roleListViewport.top);
+                const bottom = Math.min(innerHeight, roleListViewport.bottom);
+                if (right - left < 16 || bottom - top < 16) return [];
+                return [0.5, 0.34, 0.24, 0.66, 0.76].map((horizontal) => ({
+                  x: Math.round(left + (right - left) * horizontal),
+                  y: Math.round(top + (bottom - top) * vertical),
+                }));
+              })
+              .find(({ x, y }) => {
+                const at = document.elementFromPoint(x, y);
+                return (
+                  x >= 8 &&
+                  x <= innerWidth - 8 &&
+                  y >= 8 &&
+                  y <= innerHeight - 8 &&
+                  neutralAnchor(at, true) &&
+                  scrollContainer(at) === listContainer
+                );
+              })
+          : undefined;
+        const rest = toward.kind === "inspect-item" ? detailPointerRest() : undefined;
+        const center = rest
+            ? { x: rest.rect.x + 3, y: rest.rect.y + 3 }
+            : listAnchor || { x: innerWidth / 2, y: innerHeight / 2 },
           anchor = document.elementFromPoint(center.x, center.y);
         if (!anchor || anchor.closest('.yidun_popup,.geetest_panel,[role="dialog"]'))
           throw new Error("unsupported:scroll-overlay");
         rect = { x: center.x - 8, y: center.y - 8, width: 16, height: 16 };
+        const container = scrollContainer(anchor);
+        scrollAnchors = [0.34, 0.24, 0.66, 0.76].flatMap((offset) => {
+          const x = Math.round(innerWidth * offset),
+            y = center.y;
+          const at = document.elementFromPoint(x, y);
+          if (
+            !container ||
+            x === center.x ||
+            !neutralAnchor(at) ||
+            scrollContainer(at) !== container
+          )
+            return [];
+          return [{ x: x - 8, y: y - 8, width: 16, height: 16 }];
+        });
+        const resolvedHref =
+          !detailEntry && node instanceof HTMLAnchorElement ? node.href : undefined;
+        const detailRowRect = detailEntry?.row?.getBoundingClientRect();
         scrollTarget = {
-          semantic: plan.target.toward,
+          semantic: toward,
           rect: {
             x: observedRect.x,
             y: observedRect.y,
@@ -1225,11 +1912,38 @@
           },
           label: node.getAttribute("aria-label") || node.getAttribute("alt") || text(node),
           controlId: node.id,
-          href: node instanceof HTMLAnchorElement ? node.href : undefined,
+          href: resolvedHref,
+          entryPortrait: entryPortrait(node, toward),
+          equipmentIcon: equipmentIcon(node, toward),
+          rootRoleList: !!listAnchor && container === listContainer,
+          ...(detailEntry && detailRowRect
+            ? {
+                hasThumb: !!detailEntry.row.querySelector(".product-item-thumb"),
+                rowRect: {
+                  x: detailRowRect.x,
+                  y: detailRowRect.y,
+                  width: detailRowRect.width,
+                  height: detailRowRect.height,
+                },
+                rowHints: detailEntry.rowHints,
+              }
+            : {}),
         };
       }
       if (message.kind === "revalidate" && nodes.get(plan.actionId)?.node !== node)
         throw new Error("stale:node");
+      if (plan.target.kind === "inspect-item" && node instanceof HTMLImageElement) {
+        const hoverPoint = [0.5, 0.08, 0.92]
+          .flatMap((horizontal) =>
+            [0.5, 0.08, 0.92].map((vertical) => ({
+              x: fullRect.x + fullRect.width * horizontal,
+              y: fullRect.y + fullRect.height * vertical,
+            })),
+          )
+          .find((point) => document.elementFromPoint(point.x, point.y) === node);
+        if (hoverPoint && rect.width >= 25 && rect.height >= 25)
+          rect = { x: hoverPoint.x - 2, y: hoverPoint.y - 2, width: 4, height: 4 };
+      }
       const x = rect.x + rect.width / 2,
         y = rect.y + rect.height / 2;
       const hit = document.elementFromPoint(x, y);
@@ -1248,7 +1962,7 @@
         actionId: plan.actionId,
         pageId,
         pageGeneration: generation,
-        targetVersion: `${revision}:${text(node).slice(0, 80)}`,
+        targetVersion: `${["return-to-list", "detail-tab", "detail-subtab"].includes(plan.target.kind) ? generation : revision}:${text(node).slice(0, 80)}`,
         sampledAt: Date.now(),
         rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
         viewport: {
@@ -1264,8 +1978,49 @@
         url: location.href,
         title: document.title,
         scrollTarget,
+        scrollAnchors,
         slider: protectedSlider?.slider,
-        href: node instanceof HTMLAnchorElement ? node.href : undefined,
+        href:
+          node instanceof HTMLAnchorElement &&
+          !(plan.target.kind === "listing-detail" && isWebRoleSearch())
+            ? node.href
+            : undefined,
+        entryPortrait: hit === node ? entryPortrait(node, plan.target) : undefined,
+        equipmentIcon: hit === node ? equipmentIcon(node, plan.target) : undefined,
+        ...(plan.target.kind === "listing-detail"
+          ? (() => {
+              const entry = webListingRows(globals.QueryResult).find(
+                (item) =>
+                  item.thumb === node &&
+                  item.serverId === plan.target.serverId &&
+                  item.eid === plan.target.eid,
+              );
+              const rowRect = entry?.row?.getBoundingClientRect();
+              const listFrame = entry?.row
+                .closest('[class^="mainContent_"], [class*=" mainContent_"]')
+                ?.getBoundingClientRect();
+              const left = Math.max(0, listFrame?.left ?? 0);
+              const top = Math.max(0, listFrame?.top ?? 0);
+              const right = Math.min(innerWidth, listFrame?.right ?? 0);
+              const bottom = Math.min(innerHeight, listFrame?.bottom ?? 0);
+              return entry && rowRect
+                ? {
+                    rowRect: {
+                      x: rowRect.x,
+                      y: rowRect.y,
+                      width: rowRect.width,
+                      height: rowRect.height,
+                    },
+                    rowHints: entry.rowHints,
+                    ...(right > left && bottom > top
+                      ? {
+                          listFrame: { x: left, y: top, width: right - left, height: bottom - top },
+                        }
+                      : {}),
+                  }
+                : {};
+            })()
+          : {}),
         control: {
           id: node.id,
           tagName: node.tagName,

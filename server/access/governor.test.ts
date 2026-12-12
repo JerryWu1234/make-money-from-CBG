@@ -176,7 +176,13 @@ it("moves only an unfinished query after its exact completed navigation permit",
   const f = fixture();
   f.gate.registerQuery(f.context, { accepted: false });
   const target = { kind: "refresh-list" as const, url: "https://xyq.cbg.163.com/list" };
-  const document = { pageId: "fresh-document", pageGeneration: 1 };
+  const document = {
+    pageId: "fresh-document",
+    pageGeneration: 1,
+    sourceKind: "extension-native",
+    queryId: "unrelated-query",
+    stopEpoch: f.context.stopEpoch + 1,
+  };
   const action = { ...f.context, actionId: "refresh", target };
   errorCode(
     () => f.gate.movePendingQuery(f.context, document, action.actionId, target),
@@ -194,7 +200,12 @@ it("moves only an unfinished query after its exact completed navigation permit",
     "query_navigation_not_confirmed",
   );
   const next = f.gate.movePendingQuery(f.context, document, action.actionId, target);
-  expect(next).toMatchObject({ ...document, queryId: f.context.queryId, actionId: "refresh" });
+  expect(next).toMatchObject({
+    ...f.context,
+    pageId: document.pageId,
+    pageGeneration: document.pageGeneration,
+    actionId: "refresh",
+  });
   errorCode(() => f.gate.withProgress(next, () => undefined), "query_not_accepted");
   f.gate.registerQuery(next, { accepted: true });
   expect(() => f.gate.withProgress(next, () => undefined)).not.toThrow();

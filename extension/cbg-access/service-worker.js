@@ -13,6 +13,7 @@ let port,
   userFocusPending = 0,
   announcedPort = null;
 const rates = new Map();
+const bindingNavigations = new WeakSet();
 const serial = (fn) => {
   chain = chain.then(fn, fn);
   return chain;
@@ -138,6 +139,7 @@ async function connect() {
       value.observing = false;
       value.controlRevision = revision;
       delete value.navigation;
+      delete value.inPlaceSearch;
       delete value.parent;
       value.authority = null;
       await save(value);
@@ -226,6 +228,7 @@ async function command(message) {
     value.stopped = true;
     value.observing = false;
     delete value.navigation;
+    delete value.inPlaceSearch;
     await save(value);
     if (bound && value.controlRevision === revision)
       await chrome.tabs
@@ -243,8 +246,8 @@ async function command(message) {
       const stillCurrent = () =>
         port === commandPort && value.bound === bound && (value.controlRevision || 0) === revision;
       if (value.autoPaused) throw new Error("focus-manually-paused");
+      if (!bound) throw new Error("bound-tab-closed");
       if (
-        !bound ||
         !context ||
         context.pageId !== bound.pageId ||
         context.pageGeneration !== bound.pageGeneration ||
@@ -280,6 +283,8 @@ async function command(message) {
           !verified.active
         )
           throw new Error("focus-page-changed");
+        value.observing = true;
+        announcedPort = port;
         reply({ kind: "command-result", actionId: message.actionId, ok: true, posted: false });
       } finally {
         userFocusPending--;
@@ -294,6 +299,58 @@ async function command(message) {
         ok: true,
         posted: false,
       });
+      return;
+    }
+    if (message.command === "open-cbg") {
+      const shouldFocus = message.focus !== false;
+      const allTabs = typeof chrome.tabs.query === "function" ? await chrome.tabs.query({}) : [];
+      const cbgTabs = allTabs.filter((tab) => eligibleTab(tab));
+      const preferred =
+        cbgTabs.find((tab) => value.bound && tab.id === value.bound.tabId) ||
+        cbgTabs.find((tab) => {
+          try {
+            return !new URL(tab.url).pathname.startsWith("/web/equip/");
+          } catch {
+            return false;
+          }
+        }) ||
+        cbgTabs[0];
+      if (!preferred) {
+        reply({
+          kind: "command-result",
+          actionId: message.actionId,
+          ok: true,
+          posted: false,
+          reused: false,
+        });
+        return;
+      }
+      if (shouldFocus) userFocusPending++;
+      automaticSelection++;
+      try {
+        if (shouldFocus) {
+          await chrome.windows.update(preferred.windowId, { state: "normal", focused: true });
+          await chrome.tabs.update(preferred.id, { active: true });
+        }
+        if (value.bound && value.bound.tabId !== preferred.id && !value.stopped)
+          await command({ command: "stop", actionId: crypto.randomUUID() });
+        if (keepsOwnedDetail(value, preferred) || (value.navigation && !shouldFocus)) {
+          reply({ kind: "command-result", actionId: message.actionId, ok: true, reused: true });
+          return;
+        }
+        if (!value.bound || value.bound.tabId !== preferred.id || value.stopped)
+          await bindTab(preferred);
+        else await restoreObservation(value, commandPort);
+        reply({
+          kind: "command-result",
+          actionId: message.actionId,
+          ok: true,
+          posted: false,
+          reused: true,
+        });
+      } finally {
+        if (shouldFocus) userFocusPending--;
+      }
       return;
     }
     if (message.command === "resume") {
@@ -318,7 +375,10 @@ async function command(message) {
       if (!stillCurrent()) throw new Error("recovery-generation-changed");
       const window = await chrome.windows.get(current.windowId);
       if (!stillCurrent()) throw new Error("recovery-generation-changed");
-      if (!current.active || !window.focused || new URL(current.url).origin !== ORIGIN)
+      if (
+        new URL(current.url).origin !== ORIGIN ||
+        (message.context.recoveryEpoch && (!current.active || !window.focused))
+      )
         throw new Error("recovery-foreground-mismatch");
       value.observerContext = message.context;
       value.observing = true;
@@ -337,6 +397,7 @@ async function command(message) {
       value.stopped = false;
       await save(value);
       if (!stillCurrent() || value.stopped) throw new Error("recovery-generation-changed");
+      announcedPort = port;
       reply({
         kind: "command-result",
         actionId: message.actionId,
@@ -397,6 +458,7 @@ async function command(message) {
         "detail-subtab",
         "detail-entry",
         "inspect-item",
+        "dismiss-detail-tooltip",
         "market-entry",
         "market-field",
         "market-reset",
@@ -439,33 +501,73 @@ async function command(message) {
     if (!prepared?.ok) throw new Error(prepared?.error || "prepare-failed");
     const verified = await chrome.tabs.sendMessage(tab.id, { kind: "revalidate", plan });
     assertCurrent();
+    const changed = !verified?.ok
+      ? `revalidate-failed:${verified?.error || "missing-proof"}`
+      : verified.proof.targetVersion !== prepared.proof.targetVersion
+        ? "target-version-changed"
+        : JSON.stringify(verified.proof.rect) !== JSON.stringify(prepared.proof.rect)
+          ? "target-rect-changed"
+          : JSON.stringify(verified.proof.scrollAnchors) !==
+              JSON.stringify(prepared.proof.scrollAnchors)
+            ? "scroll-anchors-changed"
+            : undefined;
+    if (changed) {
+      reply({
+        kind: "command-result",
+        actionId: plan.actionId,
+        ok: false,
+        posted: false,
+        error: "target-changed",
+        detail: changed,
+      });
+      return;
+    }
+    const proofUrl = new URL(verified.proof.url || tab.url);
     if (
-      !verified?.ok ||
-      verified.proof.targetVersion !== prepared.proof.targetVersion ||
-      JSON.stringify(verified.proof.rect) !== JSON.stringify(prepared.proof.rect)
-    )
-      throw new Error("target-changed");
+      proofUrl.origin === ORIGIN &&
+      proofUrl.pathname === "/web/advance/search" &&
+      proofUrl.searchParams.get("search_type") === "overall_search_role" &&
+      (["sort", "refresh-list", "next-page", "jump-page"].includes(plan.target.kind) ||
+        (plan.target.kind === "query" && plan.target.stage === "web-submit"))
+    ) {
+      value.inPlaceSearch = {
+        actionId: plan.actionId,
+        revision: control.revision,
+        tabId: tab.id,
+        deadline: Date.now() + 15000,
+      };
+      await save(value);
+    }
     if (
       ["listing-detail", "market-entry", "return-to-list", "refresh-list"].includes(
         plan.target.kind,
-      )
+      ) ||
+      (plan.target.kind === "query" && plan.target.stage === "web-nav")
     ) {
-      value.navigation = {
-        controlRevision: value.controlRevision || 0,
-        bindingEpoch: value.bound.bindingEpoch,
-        plan,
-        fromTabId: tab.id,
-        fromUrl: tab.url,
-        parent: value.parent,
-        expectedUrl:
-          plan.target.kind === "listing-detail"
-            ? `${ORIGIN}/equip?s=${plan.target.serverId}&eid=${encodeURIComponent(plan.target.eid)}`
-            : ["return-to-list", "refresh-list"].includes(plan.target.kind)
-              ? plan.target.url
-              : verified.proof.href,
-        createdAt: Date.now(),
-      };
-      await save(value);
+      const samePageWebRefresh =
+        plan.target.kind === "refresh-list" &&
+        new URL(verified.proof.url).pathname === "/web/advance/search";
+      if (!samePageWebRefresh) {
+        value.navigation = {
+          controlRevision: value.controlRevision || 0,
+          bindingEpoch: value.bound.bindingEpoch,
+          plan,
+          fromTabId: tab.id,
+          fromWindowId: tab.windowId,
+          fromUrl: tab.url,
+          parent: value.parent,
+          expectedUrl:
+            plan.target.kind === "query" && plan.target.stage === "web-nav"
+              ? `${ORIGIN}/web/advance/search?search_type=overall_search_role&act=recommd_by_role`
+              : ["return-to-list", "refresh-list"].includes(plan.target.kind)
+                ? plan.target.url
+                : plan.target.kind === "market-entry"
+                  ? verified.proof.href
+                  : undefined,
+          createdAt: Date.now(),
+        };
+        await save(value);
+      }
     }
     assertCurrent();
     verified.proof.ownedChildTab =
@@ -545,14 +647,32 @@ chrome.action.onClicked.addListener(async (tab) => {
   await save(value);
   await bindTab(tab);
 });
-async function bindTab(tab, selection) {
+async function bindTab(tab, selection, expectedRevision) {
   const value = await state();
+  if (
+    selection !== undefined &&
+    (expectedRevision !== (value.controlRevision || 0) ||
+      selection !== automaticSelection ||
+      value.navigation)
+  )
+    return;
+  if (keepsOwnedDetail(value, tab)) return;
+  const priorBinding = {
+    tabId: value.bound?.tabId,
+    cameFromListClick: value.bound?.cameFromListClick,
+    childTabId: value.parent?.childTabId,
+    stopped: value.stopped,
+    observing: value.observing,
+    connected: Boolean(port),
+    automatic: selection !== undefined,
+  };
   const revision = (value.controlRevision = (value.controlRevision || 0) + 1);
   value.stopped = true;
   const stillCurrent = () =>
     value.controlRevision === revision &&
     value.stopped &&
-    (selection === undefined || (selection === automaticSelection && !value.autoPaused));
+    (selection === undefined ||
+      (!userFocusPending && selection === automaticSelection && !value.autoPaused));
   value.authority = null;
   if (value.bound && value.bound.tabId !== tab.id)
     await chrome.tabs
@@ -585,7 +705,8 @@ async function bindTab(tab, selection) {
     value.controlRevision === revision &&
     value.bound === binding &&
     !value.stopped &&
-    (selection === undefined || (selection === automaticSelection && !value.autoPaused));
+    (selection === undefined ||
+      (!userFocusPending && selection === automaticSelection && !value.autoPaused));
   await save(value);
   if (!stillBound()) return;
   await connect();
@@ -595,12 +716,48 @@ async function bindTab(tab, selection) {
   await enqueue("status", {
     bound: true,
     ...bound,
+    priorBinding,
     tabId: tab.id,
     windowId: tab.windowId,
     bindingEpoch: binding.bindingEpoch,
   });
   if (stillBound()) announcedPort = port;
 }
+const sameSpaSearchDocument = (leftUrl, rightUrl) => {
+  try {
+    const left = new URL(leftUrl),
+      right = new URL(rightUrl);
+    return (
+      left.origin === ORIGIN &&
+      right.origin === ORIGIN &&
+      left.pathname === "/web/advance/search" &&
+      right.pathname === left.pathname &&
+      left.searchParams.get("search_type") === right.searchParams.get("search_type")
+    );
+  } catch {
+    return false;
+  }
+};
+const continuingSearch = (value, tabId) => {
+  const search = value.inPlaceSearch;
+  return (
+    search &&
+    !value.stopped &&
+    port &&
+    search.revision === (value.controlRevision || 0) &&
+    search.tabId === tabId &&
+    value.bound?.tabId === tabId &&
+    Date.now() < search.deadline
+  );
+};
+const keepsOwnedDetail = (value, tab) =>
+  value.bound?.cameFromListClick === true &&
+  value.bound?.tabId === tab.id &&
+  value.bound.windowId === tab.windowId &&
+  new URL(value.bound.url).pathname === new URL(tab.url).pathname &&
+  value.observing &&
+  !value.stopped &&
+  port;
 async function reconcileAutomaticBinding(selection) {
   if (typeof chrome.tabs.query !== "function") return;
   const value = await state();
@@ -614,6 +771,8 @@ async function reconcileAutomaticBinding(selection) {
   )
     return;
   if (!eligibleTab(tab)) return;
+  if (continuingSearch(value, tab.id)) return;
+  if (keepsOwnedDetail(value, tab)) return;
   // Binding only enables bounded, read-only snapshots. Actual input commands
   // independently require the official tab and its Chrome window to be focused.
   if (
@@ -644,15 +803,22 @@ async function reconcileAutomaticBinding(selection) {
     )
       return;
   }
+  const sameSearchDocument = sameSpaSearchDocument(value.bound?.url, tab.url);
+  const sameUrl = value.bound?.url?.split("#")[0] === tab.url?.split("#")[0] || sameSearchDocument;
   if (
     value.observing === true &&
     value.bound?.tabId === tab.id &&
     value.bound.windowId === tab.windowId &&
-    value.bound.url === tab.url &&
+    sameUrl &&
     port &&
-    announcedPort === port
-  )
+    (announcedPort === port || (sameSearchDocument && !value.stopped && value.authority))
+  ) {
+    if (value.bound.url !== tab.url) {
+      value.bound.url = tab.url;
+      await save(value);
+    }
     return;
+  }
   const [current] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
   if (
     current?.id !== tab.id ||
@@ -666,7 +832,7 @@ async function reconcileAutomaticBinding(selection) {
   if (
     value.bound &&
     (value.bound.tabId !== tab.id ||
-      value.bound.url !== tab.url ||
+      (!sameSpaSearchDocument(value.bound.url, tab.url) && value.bound.url !== tab.url) ||
       value.bound.windowId !== tab.windowId)
   ) {
     const oldBinding = bindingIdentity(value.bound);
@@ -680,6 +846,7 @@ async function reconcileAutomaticBinding(selection) {
       value.controlRevision !== stoppedRevision
     )
       return;
+    revision = stoppedRevision;
   }
   if (selection !== automaticSelection) return;
   const [selected] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
@@ -691,7 +858,7 @@ async function reconcileAutomaticBinding(selection) {
     value.navigation
   )
     return;
-  await bindTab(tab, selection);
+  await bindTab(tab, selection, revision);
 }
 function scheduleAutomaticBinding() {
   automaticSelection++;
@@ -720,81 +887,138 @@ async function finishedNavigation(tabId) {
   const stillCurrent = () =>
     value.navigation === navigation &&
     !value.stopped &&
+    !navigation.ambiguousChild &&
     (value.controlRevision || 0) === navigation.controlRevision;
-  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  let tab = await chrome.tabs.get(tabId).catch(() => null);
   if (!stillCurrent()) return;
   if (
     !tab?.url ||
-    (!tab.active && tabId !== navigation.fromTabId) ||
+    (!tab.active &&
+      tabId !== navigation.fromTabId &&
+      navigation.plan.target.kind !== "listing-detail") ||
     new URL(tab.url).origin !== ORIGIN
   )
     return;
-  const actual = new URL(tab.url),
-    expected = new URL(navigation.expectedUrl);
-  if (
-    actual.pathname !== expected.pathname ||
-    (actual.pathname === "/equip"
-      ? actual.searchParams.get("s") !== expected.searchParams.get("s") ||
-        actual.searchParams.get("eid") !== expected.searchParams.get("eid")
-      : actual.search !== expected.search)
-  )
-    return;
-  const bound = await chrome.tabs
-    .sendMessage(tab.id, { kind: "bind", plan: navigation.plan })
-    .catch(() => null);
-  const releaseStaleObservation = async () => {
-    if (typeof bound?.observerToken === "string")
-      await chrome.tabs
-        .sendMessage(tab.id, { kind: "stop", observerToken: bound.observerToken })
-        .catch(() => {});
-  };
-  if (!bound || !stillCurrent()) {
-    await releaseStaleObservation();
-    return;
+  const actual = new URL(tab.url);
+  if (actual.username || actual.password) return;
+  const target = navigation.plan.target;
+  if (target.kind === "listing-detail") {
+    if (
+      tabId !== navigation.childTabId ||
+      tab.windowId !== navigation.fromWindowId ||
+      tab.status !== "complete"
+    )
+      return;
+    const webProduct = /^\/web\/equip\/(\d+)\/[^/?#]+$/.exec(actual.pathname);
+    const legacyProduct =
+      actual.pathname === "/equip" &&
+      actual.searchParams.get("s") === target.serverId &&
+      actual.searchParams.get("eid") === target.eid;
+    if (!legacyProduct && webProduct?.[1] !== target.serverId) return;
+    if (!tab.active) {
+      // Some official thumbnail links open their child in the background.
+      // Activate only that already-created child while the verified opener
+      // still has focus. No navigation or input is sent to another tab.
+      const opener = await chrome.tabs.get(navigation.fromTabId).catch(() => null);
+      const window = await chrome.windows.get(tab.windowId).catch(() => null);
+      if (
+        !stillCurrent() ||
+        !opener?.active ||
+        opener.windowId !== tab.windowId ||
+        !window?.focused
+      )
+        return;
+      const actualUrl = tab.url;
+      await chrome.tabs.update(tabId, { active: true }).catch(() => {});
+      tab = await chrome.tabs.get(tabId).catch(() => null);
+      if (
+        !stillCurrent() ||
+        !tab?.active ||
+        tab.url !== actualUrl ||
+        tab.windowId !== navigation.fromWindowId
+      )
+        return;
+    }
+  } else {
+    if (!navigation.expectedUrl) return;
+    const expected = new URL(navigation.expectedUrl);
+    const webSearch = target.kind === "query" && target.stage === "web-nav";
+    if (
+      actual.pathname !== expected.pathname ||
+      (webSearch
+        ? actual.searchParams.get("search_type") !== expected.searchParams.get("search_type")
+        : actual.search !== expected.search)
+    )
+      return;
   }
-  if (value.bound?.tabId !== tab.id && value.bound)
-    await chrome.tabs
-      .sendMessage(value.bound.tabId, { kind: "unbind", observerToken: value.bound.observerToken })
-      .catch(() => {});
-  if (!stillCurrent()) {
-    await releaseStaleObservation();
-    return;
-  }
-  if (navigation.plan.target.kind === "listing-detail")
-    value.parent = {
-      tabId: navigation.fromTabId,
-      url: navigation.fromUrl,
-      childTabId: tabId === navigation.fromTabId ? null : tabId,
+  if (bindingNavigations.has(navigation)) return;
+  bindingNavigations.add(navigation);
+  try {
+    const bound = await chrome.tabs
+      .sendMessage(tab.id, { kind: "bind", plan: navigation.plan })
+      .catch(() => null);
+    const releaseStaleObservation = async () => {
+      if (typeof bound?.observerToken === "string")
+        await chrome.tabs
+          .sendMessage(tab.id, { kind: "stop", observerToken: bound.observerToken })
+          .catch(() => {});
     };
-  else if (navigation.plan.target.kind === "return-to-list") delete value.parent;
-  value.bound = {
-    tabId: tab.id,
-    windowId: tab.windowId,
-    url: tab.url,
-    bindingEpoch: navigation.bindingEpoch,
-    ...bound,
-  };
-  delete value.navigation;
-  announcedPort = port;
-  const binding = value.bound;
-  const stillBound = () =>
-    value.bound === binding &&
-    !value.stopped &&
-    (value.controlRevision || 0) === navigation.controlRevision;
-  await save(value);
-  if (!stillBound()) return;
-  await enqueue("status", {
-    navigated: true,
-    ...bound,
-    actionId: navigation.plan.actionId,
-    tabId: tab.id,
-    windowId: tab.windowId,
-    bindingEpoch: binding.bindingEpoch,
-  });
-  if (!stillBound()) return;
-  await chrome.tabs
-    .sendMessage(tab.id, { kind: "capture", observerToken: bound.observerToken })
-    .catch(() => {});
+    if (!bound || !stillCurrent()) {
+      await releaseStaleObservation();
+      return;
+    }
+    if (value.bound?.tabId !== tab.id && value.bound)
+      await chrome.tabs
+        .sendMessage(value.bound.tabId, {
+          kind: "unbind",
+          observerToken: value.bound.observerToken,
+        })
+        .catch(() => {});
+    if (!stillCurrent()) {
+      await releaseStaleObservation();
+      return;
+    }
+    if (navigation.plan.target.kind === "listing-detail")
+      value.parent = {
+        tabId: navigation.fromTabId,
+        url: navigation.fromUrl,
+        childTabId: tabId,
+      };
+    else if (navigation.plan.target.kind === "return-to-list") delete value.parent;
+    value.bound = {
+      tabId: tab.id,
+      windowId: tab.windowId,
+      url: tab.url,
+      bindingEpoch: navigation.bindingEpoch,
+      cameFromListClick: navigation.plan.target.kind === "listing-detail",
+      ...bound,
+    };
+    const committedRevision = (value.controlRevision = (value.controlRevision || 0) + 1);
+    value.observing = true;
+    delete value.navigation;
+    announcedPort = port;
+    const binding = value.bound;
+    const stillBound = () =>
+      value.bound === binding &&
+      !value.stopped &&
+      (value.controlRevision || 0) === committedRevision;
+    await save(value);
+    if (!stillBound()) return;
+    await enqueue("status", {
+      navigated: true,
+      ...bound,
+      actionId: navigation.plan.actionId,
+      tabId: tab.id,
+      windowId: tab.windowId,
+      bindingEpoch: binding.bindingEpoch,
+    });
+    if (!stillBound()) return;
+    await chrome.tabs
+      .sendMessage(tab.id, { kind: "capture", observerToken: bound.observerToken })
+      .catch(() => {});
+  } finally {
+    bindingNavigations.delete(navigation);
+  }
 }
 async function rebindAfterNavigation(tabId) {
   let value = await state();
@@ -838,7 +1062,52 @@ async function rebindAfterNavigation(tabId) {
 chrome.tabs.onUpdated.addListener((tabId, info) => {
   void (async () => {
     const value = await state();
-    if (info.status === "loading" && value.bound?.tabId === tabId && !value.navigation) {
+    if (continuingSearch(value, tabId)) {
+      const bound = value.bound;
+      const search = value.inPlaceSearch;
+      const replied = await chrome.tabs
+        .sendMessage(tabId, {
+          kind: "search-document",
+          observerToken: bound.observerToken,
+          pageId: bound.pageId,
+          pageGeneration: bound.pageGeneration,
+          actionId: search.actionId,
+        })
+        .catch(() => null);
+      if (value.bound !== bound || value.inPlaceSearch !== search) return;
+      if (continuingSearch(value, tabId) && replied?.sameDocument) return;
+      delete value.inPlaceSearch;
+      await save(value);
+      if (value.bound !== bound || value.stopped) return;
+    }
+    const detail = value.bound;
+    if (
+      (info.status === "loading" || info.status === "complete") &&
+      detail?.tabId === tabId &&
+      detail.cameFromListClick &&
+      !value.navigation &&
+      !value.stopped
+    ) {
+      const revision = value.controlRevision;
+      const observed = await chrome.tabs
+        .sendMessage(tabId, {
+          kind: "detail-document",
+          ...bindingIdentity(detail),
+          observerToken: detail.observerToken,
+        })
+        .catch(() => null);
+      if (value.bound !== detail || value.controlRevision !== revision || value.navigation) return;
+      // A loading notification can arrive after the linked document was
+      // committed or be caused by its subresources. The top-frame token
+      // identifies the document independently of Chrome's loading state.
+      if (observed?.sameDocument) return;
+    }
+    if (
+      (info.status === "loading" ||
+        (info.status === "complete" && value.bound?.cameFromListClick)) &&
+      value.bound?.tabId === tabId &&
+      !value.navigation
+    ) {
       const bound = value.bound,
         revision = (value.controlRevision = (value.controlRevision || 0) + 1);
       value.pendingRebind = {
@@ -866,7 +1135,23 @@ chrome.tabs.onUpdated.addListener((tabId, info) => {
       await finishedNavigation(tabId);
       await rebindAfterNavigation(tabId);
       await scheduleAutomaticBinding();
-    } else if (info.url && info.status !== "loading") await scheduleAutomaticBinding();
+    } else if (info.url && info.status !== "loading") {
+      if (
+        value.bound?.tabId === tabId &&
+        !value.navigation &&
+        value.observing &&
+        !value.stopped &&
+        port &&
+        sameSpaSearchDocument(value.bound.url, info.url)
+      ) {
+        // Sorting and paging on this document keep its observer token and authority.
+        value.bound.url = info.url;
+        await save(value);
+        return;
+      }
+      if (value.navigation?.plan.target.kind !== "listing-detail") await finishedNavigation(tabId);
+      await scheduleAutomaticBinding();
+    }
   })();
 });
 chrome.tabs.onCreated.addListener((tab) => {
@@ -874,6 +1159,14 @@ chrome.tabs.onCreated.addListener((tab) => {
     const value = await state();
     if (value.navigation && tab.openerTabId === value.navigation.fromTabId) {
       const navigation = value.navigation;
+      if (navigation.plan.target.kind === "listing-detail") {
+        if (tab.windowId !== navigation.fromWindowId) return;
+        if (navigation.childTabId !== undefined && navigation.childTabId !== tab.id) {
+          navigation.ambiguousChild = true;
+          await save(value);
+          return;
+        }
+      }
       navigation.childTabId = tab.id;
       await save(value);
       if (
@@ -914,6 +1207,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
       stopped: true,
       reason: "bound-tab-closed",
     });
+    void scheduleAutomaticBinding();
   })();
 });
 chrome.alarms.create("bridge-reconnect", { periodInMinutes: 0.5 });
@@ -928,7 +1222,17 @@ chrome.windows.onFocusChanged?.addListener(() => {
   void scheduleAutomaticBinding();
 });
 chrome.runtime.onInstalled?.addListener(() => {
-  void scheduleAutomaticBinding();
+  void serial(async () => {
+    const value = await state();
+    value.controlRevision = (value.controlRevision || 0) + 1;
+    value.bound = null;
+    value.observing = false;
+    value.stopped = true;
+    delete value.navigation;
+    delete value.parent;
+    value.authority = null;
+    await save(value);
+  }).then(() => scheduleAutomaticBinding());
 });
 chrome.runtime.onStartup?.addListener(() => {
   void scheduleAutomaticBinding();
@@ -953,6 +1257,8 @@ chrome.webRequest.onHeadersReceived.addListener(
           "/cgi-bin/equipquery.py",
           "/cgi-bin/xyq_overall_search.py",
           "/cgi-bin/role_search.py",
+          "/cgi/api/get_equip_detail",
+          "/cgi/api/get_equip_desc",
         ];
       if (
         url.origin !== ORIGIN ||

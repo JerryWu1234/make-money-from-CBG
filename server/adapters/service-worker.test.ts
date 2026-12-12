@@ -9,6 +9,60 @@ const source = readFileSync(
 const settle = async () => {
   for (let n = 0; n < 30; n++) await Promise.resolve();
 };
+
+it.each([
+  [{ ok: false, error: "stale:node" }, "revalidate-failed:stale:node"],
+  [{ ok: true, proof: { targetVersion: "two" } }, "target-version-changed"],
+  [
+    { ok: true, proof: { targetVersion: "one", rect: { x: 7, y: 5, width: 20, height: 20 } } },
+    "target-rect-changed",
+  ],
+])(
+  "reports a specific preflight rejection without issuing a proof (%j)",
+  async (sample, detail) => {
+    const f = fixture({
+      version: 1,
+      connectionEpoch: "connection",
+      nextSequence: 1,
+      outbox: [],
+      bound: {
+        tabId: 1,
+        windowId: 1,
+        pageId: "page-1",
+        pageGeneration: 1,
+        observerToken: "active-observer",
+      },
+      stopped: false,
+      authority: { stopEpoch: 0, browserSessionEpoch: "session" },
+    });
+    await settle();
+    f.deferProof();
+    f.handlers.native({
+      kind: "command",
+      command: "execute",
+      plan: {
+        actionId: "check-detail-entry",
+        pageId: "page-1",
+        pageGeneration: 1,
+        stopEpoch: 0,
+        browserSessionEpoch: "session",
+        target: { kind: "detail-entry", section: "pet", index: 4, name: "召唤兽5" },
+      },
+    });
+    await settle();
+    f.releaseProof(sample);
+    await settle();
+    expect(f.sent).toContainEqual({
+      kind: "command-result",
+      actionId: "check-detail-entry",
+      ok: false,
+      posted: false,
+      error: "target-changed",
+      detail,
+    });
+    expect(f.sent.some((message) => message.kind === "command-proof")).toBe(false);
+  },
+);
 function fixture(initial?: unknown, automaticTabs: Record<string, any>[] = []) {
   let saved: any = initial ? structuredClone(initial) : undefined;
   let focused = true;
@@ -93,6 +147,7 @@ function fixture(initial?: unknown, automaticTabs: Record<string, any>[] = []) {
           id,
           windowId: 1,
           active: true,
+          status: "complete",
           url: "https://xyq.cbg.163.com/cgi-bin/equipquery.py?act=role",
           ...tabValues.get(id),
         }),
@@ -102,6 +157,8 @@ function fixture(initial?: unknown, automaticTabs: Record<string, any>[] = []) {
           return new Promise((resolve) => {
             deferredProof = resolve;
           });
+        if (message.kind === "search-document" || message.kind === "detail-document")
+          return { sameDocument: observerTokens.get(tabId) === message.observerToken };
         if (message.kind === "bind") {
           const observerToken = `observer-${++tokenSequence}`;
           observerTokens.set(tabId, observerToken);
@@ -364,8 +421,9 @@ describe("MV3 trust boundary and durable outbox", () => {
         createdAt: Date.now(),
         controlRevision: 0,
         fromTabId: 1,
+        fromWindowId: 1,
+        childTabId: 2,
         fromUrl: "https://xyq.cbg.163.com/cgi-bin/equipquery.py?act=role",
-        expectedUrl: childUrl,
         bindingEpoch: "navigation",
         plan: {
           actionId: "old-navigation",
@@ -680,6 +738,60 @@ const settleAutomatic = async () => {
   await settle();
 };
 describe("automatic domain-limited observation", () => {
+  it("retains the bound document when an in-flight sort changes the SPA URL and loading status", async () => {
+    const url = "https://xyq.cbg.163.com/web/advance/search?search_type=overall_search_role";
+    const f = fixture(undefined, [automaticRoleTab(1, url)]);
+    await settleAutomatic();
+    f.tabValues.set(1, { url });
+    f.handlers.native({
+      kind: "command",
+      command: "resume",
+      actionId: "resume-sort",
+      context: {
+        pageId: "page-1",
+        pageGeneration: 1,
+        stopEpoch: 1,
+        browserSessionEpoch: "session",
+      },
+    });
+    await settleAutomatic();
+    const binding = f.saved().bound;
+    f.handlers.native({
+      kind: "command",
+      command: "execute",
+      plan: {
+        actionId: "sort",
+        pageId: "page-1",
+        pageGeneration: 1,
+        stopEpoch: 1,
+        browserSessionEpoch: "session",
+        target: { kind: "sort", value: "expire_time DESC" },
+      },
+    });
+    await settleAutomatic();
+    const sorted = url + "&order_by=expire_time+DESC";
+    f.tabValues.set(1, { url: sorted });
+    f.selectAutomatic(automaticRoleTab(1, sorted));
+    f.handlers.updated(1, { status: "loading", url: sorted });
+    await settleAutomatic();
+    expect(f.saved().bound).toEqual(binding);
+    expect(f.saved().stopped).toBe(false);
+    expect(f.saved().pendingRebind).toBeUndefined();
+  });
+
+  it("keeps the same observer when the role SPA changes its sort while the tab is backgrounded", async () => {
+    const url = "https://xyq.cbg.163.com/web/advance/search?search_type=overall_search_role";
+    const f = fixture(undefined, [automaticRoleTab(1, url)]);
+    await settleAutomatic();
+    const before = f.saved().bound;
+    f.selectAutomatic(undefined);
+    const sortedUrl = url + "&order_by=expire_time+DESC";
+    f.handlers.updated(1, { url: sortedUrl });
+    await settleAutomatic();
+    expect(f.saved().bound).toEqual({ ...before, url: sortedUrl });
+    expect(f.tabMessages.filter((message) => message.kind === "bind")).toHaveLength(1);
+  });
+
   it("binds the selected official page at startup without an extension click or input proof", async () => {
     const f = fixture(undefined, [automaticRoleTab()]);
     await settleAutomatic();
@@ -927,6 +1039,7 @@ it("reconciles a disconnected stale navigation instead of preserving it forever"
   });
   await settleAutomatic();
   expect(f.saved().navigation?.plan.actionId).toBe("owned-nav");
+  expect(f.saved().navigation?.expectedUrl).toBeUndefined();
   f.selectAutomatic(automaticRoleTab(2));
   f.handlers.activated({ tabId: 2 });
   await settleAutomatic();
@@ -938,6 +1051,69 @@ it("reconciles a disconnected stale navigation instead of preserving it forever"
   f.handlers.alarm();
   await settleAutomatic();
   expect(f.saved().bound?.tabId).toBe(2);
+});
+
+it("binds only the observed detail tab created by the role thumbnail's source tab", async () => {
+  const parentUrl = "https://xyq.cbg.163.com/web/advance/search?search_type=overall_search_role";
+  const f = fixture(undefined, [automaticRoleTab(1, parentUrl)]);
+  await settleAutomatic();
+  f.tabValues.set(1, { url: parentUrl });
+  f.handlers.native({
+    kind: "command",
+    command: "resume",
+    actionId: "resume-list",
+    context: { pageId: "page-1", pageGeneration: 1, stopEpoch: 1, browserSessionEpoch: "session" },
+  });
+  await settleAutomatic();
+  f.handlers.native({
+    kind: "command",
+    command: "execute",
+    plan: {
+      actionId: "click-avatar",
+      pageId: "page-1",
+      pageGeneration: 1,
+      stopEpoch: 1,
+      browserSessionEpoch: "session",
+      target: { kind: "listing-detail", serverId: "1", eid: "fixture" },
+    },
+  });
+  await settleAutomatic();
+  const observedUrl = "https://xyq.cbg.163.com/web/equip/1/site-opened-product";
+  f.tabValues.set(2, { url: observedUrl });
+  f.handlers.updated(2, { status: "complete" });
+  await settleAutomatic();
+  expect(f.saved().bound?.tabId).toBe(1);
+  f.tabValues.set(3, { url: observedUrl, status: "loading", active: false });
+  f.handlers.created({ id: 3, openerTabId: 1, windowId: 1 });
+  await settleAutomatic();
+  expect(f.saved().bound?.tabId).toBe(1);
+  f.selectAutomatic(automaticRoleTab(3, observedUrl));
+  f.holdNext("bind");
+  f.tabValues.set(3, { url: observedUrl, status: "complete", active: false });
+  f.handlers.updated(3, { status: "complete" });
+  await settleAutomatic();
+  f.handlers.updated(3, { status: "complete" });
+  await settleAutomatic();
+  expect(f.tabMessages.filter((m) => m.kind === "bind" && m.tabId === 3)).toHaveLength(1);
+  f.release();
+  await settleAutomatic();
+  expect(f.saved().bound).toMatchObject({ tabId: 3, url: observedUrl });
+  expect(f.focusCalls).toContainEqual({ tabId: 3, active: true });
+  expect(f.saved().parent).toMatchObject({ tabId: 1, childTabId: 3 });
+  const detailBinding = f.saved().bound;
+  f.handlers.updated(3, { status: "loading" });
+  f.handlers.updated(3, { status: "complete" });
+  await settleAutomatic();
+  expect(f.saved().bound).toEqual(detailBinding);
+  expect(f.observerTokens.get(3)).toBe(detailBinding.observerToken);
+  f.handlers.native({ kind: "command", command: "open-cbg", actionId: "background", focus: false });
+  await settleAutomatic();
+  expect(f.saved().bound).toEqual(detailBinding);
+  f.observerTokens.delete(3);
+  f.handlers.updated(3, { status: "complete" });
+  await settleAutomatic();
+  expect(f.saved().bound.cameFromListClick).toBeUndefined();
+  expect(f.saved().bound.observerToken).not.toBe(detailBinding.observerToken);
 });
 
 it("automatically restores same-page observation after a non-user server stop without input proof", async () => {
@@ -1133,4 +1309,24 @@ it("server-stop后的focus先真实恢复只读观察，晚到focus事件不换�
   await settleAutomatic();
   expect(f.saved().bound.bindingEpoch).toBe(before.bound.bindingEpoch);
   expect(f.saved().authority).toEqual(before.authority);
+});
+
+it("open-cbg 在 focus:false 时后台复用并绑定已有藏宝阁标签，不抢夺窗口焦点", async () => {
+  const tab = automaticRoleTab(2, "https://xyq.cbg.163.com/web/advance/search");
+  const f = fixture(undefined, [tab]);
+  await settle();
+  f.handlers.native({ kind: "command", command: "open-cbg", actionId: "bg-open", focus: false });
+  await settle();
+  expect(f.sent.find((m) => m.actionId === "bg-open")).toMatchObject({ ok: true, reused: true });
+  expect(f.focusCalls).toEqual([]);
+  expect(f.saved().bound).toMatchObject({ tabId: 2, url: tab.url });
+  expect(f.saved().stopped).toBe(false);
+
+  f.handlers.native({ kind: "command", command: "open-cbg", actionId: "fg-open", focus: true });
+  await settle();
+  expect(f.sent.find((m) => m.actionId === "fg-open")).toMatchObject({ ok: true, reused: true });
+  expect(f.focusCalls).toEqual([
+    { windowId: 1, state: "normal", focused: true },
+    { tabId: 2, active: true },
+  ]);
 });

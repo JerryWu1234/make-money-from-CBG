@@ -320,6 +320,32 @@ it("Native ready入口仍聚焦，但不重复恢复或自动输入", async () =
   expect(mocks.prepareNative).not.toHaveBeenCalled();
 });
 
+it("原生自动刷新打开仅后台绑定已有页面，不触发暂停恢复或抢焦点", async () => {
+  mocks.adapter = "extension-native";
+  const paused = mocks.gate!.reportRisk({ reason: "native-action-unknown" });
+  const result = await call("/api/browser/open", { auto: true });
+  expect(result.status).toBe(200);
+  expect(mocks.nativeBrowserState).toHaveBeenCalledWith(true, { focus: false });
+  expect(mocks.prepareNative).not.toHaveBeenCalled();
+  expect(mocks.gate!.read()).toMatchObject({ state: "needs_action", revision: paused.revision });
+});
+
+it("Native动作结果未知暂停在用户点击采集或重开时直接交恢复核验并继续", async () => {
+  mocks.adapter = "extension-native";
+  const paused = mocks.gate!.reportRisk({ reason: "native-action-unknown" });
+  mocks.gate!.reportRisk({ reason: "unknown_inflight" });
+  const current = mocks.gate!.read();
+  expect(current.revision).toBe(paused.revision + 1);
+  mocks.recover.mockResolvedValueOnce({ ...current, state: "ready", reasons: [] });
+  expect((await call("/api/crawl/start")).status).toBe(200);
+  expect(mocks.recover).toHaveBeenCalledWith(
+    current.revision,
+    ["native-action-unknown", "unknown_inflight"],
+    { id: "focus" },
+  );
+  expect(mocks.startCrawl).toHaveBeenCalledOnce();
+});
+
 it("Native硬暂停恢复也透传聚焦凭据，供恢复内部跨await核验", async () => {
   mocks.adapter = "extension-native";
   const state = mocks.gate!.reportRisk({ reason: "http_403" });

@@ -54,6 +54,8 @@ const reasons: Record<string, string> = {
   query_suspect: "查询结果异常",
   query_blocked: "查询发现访问限制，请在绑定页面处理后核对原查询条件、排序和页码",
   query_manual_verification: "查询需人工核实",
+  "native-action-unknown": "存在未确认结果的原生动作，请核对当前官网页面后确认继续",
+  native_recovery_activation_failed: "原生通道恢复激活失败，请先打开并确认当前藏宝阁页面",
   "native-activity-stopped":
     "原生活动已停止；请核对桌面状态、原查询条件、排序和页码，以及未确认操作；必要时人工恢复原查询。",
 };

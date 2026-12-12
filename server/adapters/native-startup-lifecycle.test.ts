@@ -255,13 +255,13 @@ it.skipIf(process.platform !== "darwin")(
     expect(JSON.parse(completed.stdout)).toEqual({
       kind: "input-preemption-self-test",
       ok: true,
-      checks: 14,
+      checks: 16,
       osInputPosted: false,
     });
     const geometry = spawnSync(executable, ["--self-test"], { encoding: "utf8", timeout: 5000 });
     expect(geometry.status).toBe(0);
     expect(geometry.stderr).toBe("");
-    expect(geometry.stdout).toContain("55 assertions, no input posted");
+    expect(geometry.stdout).toContain("70 assertions, no input posted");
   },
   10000,
 );

@@ -7,7 +7,7 @@ import { validateSampleSelection } from "./analysis/sample-selection";
 import { analysisConcurrency } from "./analysis/types";
 import type { SavedListingScope } from "./crawler/types";
 import { HeadRefreshSettingsError } from "./crawler/head-refresh";
-import { AccessGateError } from "./access";
+import { AccessGateError, type CrawlLease } from "./access";
 import {
   browserControl,
   browserBusyError,
@@ -47,6 +47,7 @@ const postRoutes = new Set([
   "/api/access/open",
   "/api/access/stop",
   "/api/browser/open",
+  "/api/browser/full-search",
   "/api/browser/settings/save",
   "/api/crawl/start",
   "/api/crawl/settings/save",
@@ -81,6 +82,7 @@ const postRoutes = new Set([
 
 const controlRoutes = new Set([
   "/api/browser/open",
+  "/api/browser/full-search",
   "/api/crawl/start",
   "/api/crawl/backfill",
   "/api/analysis/start",
@@ -145,7 +147,11 @@ async function resumeAccessForUser(mode: "resume" | "open" | "capture", revision
   }
   const nativeNeedsResume =
     nativeStatus?.connected && nativeStatus.pageId && nativeStatus.stopped && !nativeStatus.idle;
-  if (!nativeMode && state.state === "ready" && mode !== "resume" && !nativeNeedsResume)
+  if (
+    state.state === "ready" &&
+    mode !== "resume" &&
+    ((!nativeMode && !nativeNeedsResume) || mode === "open")
+  )
     return state;
   const analysis = await import("./analysis/controller");
   const browser = await import("./cbg");
@@ -213,7 +219,9 @@ async function resumeAccessForUser(mode: "resume" | "open" | "capture", revision
       "http_429",
       "frequency",
       "busy",
-      ...(nativeMode ? ["native_recovery_activation_failed", "native-activity-stopped"] : []),
+      ...(nativeMode
+        ? ["native_recovery_activation_failed", "native-activity-stopped", "native-action-unknown"]
+        : []),
     ]);
     if (state.reasons.some((reason) => !pageReasons.has(reason.code)))
       throw new AccessGateError(
@@ -223,7 +231,10 @@ async function resumeAccessForUser(mode: "resume" | "open" | "capture", revision
       );
     if (
       mode === "capture" ||
-      (nativeMode && state.reasons.some((reason) => reason.code === "native-activity-stopped"))
+      (nativeMode &&
+        state.reasons.some((reason) =>
+          ["native-activity-stopped", "native-action-unknown"].includes(reason.code),
+        ))
     )
       return access.recoverOfficialAccess(
         state.revision,
@@ -814,10 +825,27 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, next: () => 
             result = attempt.status;
           }
           break;
-        case "/api/crawl/stop":
-          (await import("./crawler/schedule")).disableScanSchedule();
-          result = crawler.stopCrawl();
+        case "/api/crawl/stop": {
+          const expected = (body as Record<string, unknown>).expectedLease;
+          let lease: CrawlLease | undefined;
+          if (expected !== undefined) {
+            if (!expected || typeof expected !== "object") throw new Error("目标采集批次无效");
+            const { owner, fence } = expected as Record<string, unknown>;
+            if (
+              typeof owner !== "string" ||
+              !owner ||
+              typeof fence !== "number" ||
+              !Number.isSafeInteger(fence) ||
+              fence < 1
+            )
+              throw new Error("目标采集批次无效");
+            lease = { owner, fence };
+          }
+          const scan = await import("./crawler/schedule");
+          result = lease ? crawler.stopCrawl("manual", lease) : crawler.stopCrawl();
+          scan.disableScanSchedule();
           break;
+        }
         case "/api/crawl/clear":
           {
             const scan = await import("./crawler/schedule");
@@ -852,16 +880,49 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, next: () => 
       return;
     }
 
+    if (pathname === "/api/browser/full-search") {
+      if (crawler.isCrawling()) {
+        res.statusCode = 409;
+        res.end(JSON.stringify({ error: "请先暂停采集，再执行全服搜索" }));
+        return;
+      }
+      const { browserSettings } = await import("./browser-settings");
+      if (browserSettings().accessAdapter !== "extension-native") {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ error: "自动点击全服搜索仅支持扩展读取与 macOS 输入通路" }));
+        return;
+      }
+      await resumeAccessForUser("capture");
+      const { runNativeFullSearch } = await import("./native-access");
+      const controller = new AbortController();
+      const cancel = () => controller.abort(new Error("全服搜索请求已断开"));
+      res.once("close", cancel);
+      try {
+        const result = await runNativeFullSearch(controller.signal);
+        if (!res.destroyed) res.end(JSON.stringify(result));
+      } finally {
+        res.removeListener("close", cancel);
+      }
+      return;
+    }
     if (pathname === "/api/browser/open" && crawler.isCrawling()) {
       res.statusCode = 409;
       res.end(JSON.stringify({ error: "请先暂停采集，再重新打开角色查询" }));
       return;
     }
-    if (pathname === "/api/browser/open") await resumeAccessForUser("open");
+    const autoOpen =
+      pathname === "/api/browser/open" && (body as Record<string, unknown>).auto === true;
+    if (pathname === "/api/browser/open" && !autoOpen) await resumeAccessForUser("open");
     const { browserSettings } = await import("./browser-settings");
     if (browserSettings().accessAdapter === "extension-native") {
       const { nativeBrowserState } = await import("./native-access");
-      res.end(JSON.stringify(await nativeBrowserState(pathname === "/api/browser/open")));
+      res.end(
+        JSON.stringify(
+          autoOpen
+            ? await nativeBrowserState(true, { focus: false })
+            : await nativeBrowserState(pathname === "/api/browser/open"),
+        ),
+      );
       return;
     }
     const browser = await import("./browser");

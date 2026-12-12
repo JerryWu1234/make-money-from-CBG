@@ -43,6 +43,7 @@ export type NativeSemanticTarget =
   | { kind: "detail-subtab"; parent: string; name: string }
   | { kind: "detail-entry"; section: "pet" | "mount" | "child"; index: number; name: string }
   | { kind: "inspect-item"; index: number; name: string; modelId: string; location: string }
+  | { kind: "dismiss-detail-tooltip" }
   | { kind: "market-entry"; category: MarketCategory }
   | { kind: "market-field"; field: string; value: string }
   | { kind: "market-reset" }
@@ -58,7 +59,7 @@ export type NativeSemanticTarget =
       value: number;
       category: MarketCategory;
     }
-  | { kind: "query" }
+  | { kind: "query"; stage?: "web-nav" | "web-server-age" | "web-submit"; age?: "1" | "2" | "3" }
   | {
       kind: "query-field";
       field: "price_min" | "price_max" | "level_min" | "level_max";
@@ -223,6 +224,7 @@ export interface PageSnapshot {
   };
   valuationSource?: Record<string, unknown>;
   wornEquipment?: WornEquipmentSource;
+  webRoleDetailReady?: boolean;
   productRevision?: string;
   productState?: "selling" | "unavailable" | "unknown";
   marketProduct?: {
@@ -241,6 +243,14 @@ export interface PageSnapshot {
   formValues?: Record<string, string>;
   roleQueryControls?: Partial<Record<RoleDiagnosticField, RoleDiagnosticControl>>;
   roleQueryDimensions?: Partial<Record<"server_type" | "serverid", string>>;
+  webSearch?: {
+    stage: "home" | "form" | "results";
+    hasNavButton: boolean;
+    hasSubmitButton: boolean;
+    resultCount: number;
+    serverAges?: ("1" | "2" | "3")[];
+    sortOrders?: string[];
+  };
   empty: boolean;
   business?: {
     kind: "fetch" | "xhr" | "jsonp";
@@ -280,6 +290,9 @@ export interface UiDriver {
   execute(plan: ActionPlan, signal?: AbortSignal): Promise<PageSnapshot>;
   stop(reason: string): Promise<void>;
 }
+/** A detail control was safely skipped, or its fields could not be verified. */
+export class LocalDetailReadError extends Error {}
+
 export class UnsupportedAdapterOperation extends Error {
   readonly code = "UNSUPPORTED_ADAPTER_OPERATION";
   constructor(operation: string) {

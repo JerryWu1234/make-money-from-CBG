@@ -97,12 +97,32 @@ export function fieldEvidence(tabs: TabSnapshot[], valuation?: ValuationCapture)
             : "房屋|庭院|房屋规模|房屋类型|环境|风水";
       const empty =
         tab.name === "坐骑"
-          ? /(?:无|暂无|没有)(?:任何)?坐骑/.test(text)
+          ? /(?:无|暂无|没有)(?:任何)?坐骑/.test(text) ||
+            (/^无\n携带玄灵珠(?:\n|$)/.test(text) &&
+              valuation?.fields.some(
+                (field) =>
+                  field.tab === tab.name && field.name === "坐骑总数" && field.value === "0",
+              ))
           : tab.name === "锦衣/外观"
             ? /(?:无|暂无|没有)(?:任何)?(?:外观|锦衣)/.test(text) &&
               /(?:无|暂无|没有)(?:任何)?(?:外观|祥瑞)/.test(text)
-            : /(?:无|暂无|没有)(?:任何)?(?:玩家之家|房屋)/.test(text);
-      const observed = new RegExp(`(?:^|\\n)(?:${labels})\\s*[：:]\\s*[^\\s：:]`).test(text);
+            : /(?:无|暂无|没有)(?:任何)?(?:玩家之家|房屋)/.test(text) ||
+              (/^房屋信息$/m.test(text) &&
+                /^居住房屋[：:]\s*无[ \t]*$/m.test(text) &&
+                (/^是否产权所有人[：:]\s*无[ \t]*$/m.test(text) ||
+                  (/^庭院等级[：:]\s*无[ \t]*$/m.test(text) &&
+                    /^房契[：:]\s*无[ \t]*$/m.test(text))));
+      const observedWebFields =
+        tab.name === "锦衣/外观"
+          ? /^锦衣道具栏$/m.test(text) && /^锦衣总数[：:]\s*\d+[ \t]*$/m.test(text)
+          : tab.name === "玩家之家" &&
+            /^房屋信息$/m.test(text) &&
+            /^居住房屋[：:]\s*[^\s：:]+[ \t]*$/m.test(text) &&
+            (/^是否产权所有人[：:]\s*[是否][ \t]*$/m.test(text) ||
+              (/^庭院等级[：:]\s*[^\s：:]+[ \t]*$/m.test(text) &&
+                /^房契[：:][ \t]*(?:\n[ \t]*)?\d+号[^\n]+$/m.test(text)));
+      const observed =
+        observedWebFields || new RegExp(`(?:^|\\n)(?:${labels})\\s*[：:]\\s*[^\\s：:]`).test(text);
       add(
         path + ".content",
         "visible-text",

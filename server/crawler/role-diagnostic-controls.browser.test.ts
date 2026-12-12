@@ -51,7 +51,7 @@ const diagnostic = (page: Page) =>
     wait: async () => {},
     clear: async () => {},
   });
-async function nativeControls(page: Page) {
+async function bindNativeObserver(page: Page) {
   await page.evaluate(() => {
     const globals = window as unknown as Record<string, any>;
     globals.__snapshots = [];
@@ -85,6 +85,9 @@ async function nativeControls(page: Page) {
         ),
       ),
   );
+}
+async function nativeControls(page: Page) {
+  await bindNativeObserver(page);
   await page.waitForFunction(() =>
     (window as unknown as Record<string, any>).__snapshots.some(
       (entry: any) => entry.payload?.roleQueryControls,
@@ -94,6 +97,83 @@ async function nativeControls(page: Page) {
     () => (window as unknown as Record<string, any>).__snapshots.at(-1).payload.roleQueryControls,
   );
 }
+it("locates the current role search button when refreshing the same page", async () => {
+  const page = await browser.newPage();
+  try {
+    await page.route("**/*", (route) =>
+      route.fulfill({
+        contentType: "text/html; charset=utf-8",
+        body: '<button stat="cid:overall_btn_search">全服搜索</button>',
+      }),
+    );
+    await page.goto("https://xyq.cbg.163.com/web/advance/search?search_type=overall_search_role");
+    await bindNativeObserver(page);
+    const proof = await page.evaluate(() => {
+      const globals = window as unknown as Record<string, any>;
+      const { pageId, pageGeneration } = globals.__snapshots.at(-1).payload;
+      return new Promise((resolve) =>
+        globals.__observerListener(
+          {
+            kind: "locate",
+            plan: { pageId, pageGeneration, target: { kind: "refresh-list", url: location.href } },
+          },
+          { id: "test-extension" },
+          resolve,
+        ),
+      );
+    });
+    expect(proof).toMatchObject({ ok: true, location: { needsScroll: false } });
+  } finally {
+    await page.close();
+  }
+});
+it("reads a skill level only from the visible row for that exact skill icon", async () => {
+  const page = await browser.newPage();
+  try {
+    await page.route("**/*", (route) =>
+      route.fulfill({
+        contentType: "text/html; charset=utf-8",
+        body: `<div class="role-detail-info">
+          <ul><li>人物/修炼</li><li class="on">技能</li><li>道具/法宝</li><li>召唤兽/孩子</li></ul>
+          <div id="role_info_box">
+          <div>${"技能说明".repeat(40)}</div>
+          <ul>
+            <li><img width="40" height="40" data_skill_type="school_skill" data_equip_name="阴风绝章"><p>150</p><h5>阴风绝章</h5></li>
+          </ul>
+          <table><tr>
+            <td><img width="40" height="40" data_skill_type="life_skill_lists" data_equip_name="强身术"><p>134</p><h5>强身术</h5></td>
+            <td><img width="40" height="40" data_skill_type="life_skill_lists" data_equip_name="养生之道"><p>120</p><h5>冥想</h5></td>
+            <td><img width="40" height="40" data_skill_type="juqing_skill_lists" data_equip_name="丹青之道"><p hidden>15</p><h5>丹青之道</h5></td>
+          </tr></table>
+          </div>
+        </div>`,
+      }),
+    );
+    await page.goto("https://xyq.cbg.163.com/web/equip/1/fixture");
+    await bindNativeObserver(page);
+    const skills = await page.evaluate(() => {
+      const globals = window as unknown as Record<string, any>;
+      return (
+        globals.__snapshots.at(-1).payload.detail.tabs[0].elements as Record<string, string>[]
+      )
+        .filter((item) => item.data_skill_type)
+        .map((item) => [item.data_equip_name, item.data_visible_level ?? null]);
+    });
+    const active = await page.evaluate(
+      () =>
+        (window as unknown as Record<string, any>).__snapshots.at(-1).payload.detail.tabs[0].name,
+    );
+    expect(active).toBe("技能");
+    expect(skills).toEqual([
+      ["阴风绝章", "150"],
+      ["强身术", "134"],
+      ["养生之道", null],
+      ["丹青之道", null],
+    ]);
+  } finally {
+    await page.close();
+  }
+});
 it("both production DOM observers read all four visible values and numeric constraints", async () => {
   const page = await fixture();
   try {

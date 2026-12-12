@@ -21,9 +21,9 @@ export interface AccessPolicy {
 export const DEFAULT_ACCESS_POLICY: AccessPolicy = {
   schemaVersion: 1,
   version: 1,
-  minIntervalMs: 5000,
+  minIntervalMs: 800,
   windowMs: 60000,
-  maxActionsPerWindow: 12,
+  maxActionsPerWindow: 45,
   maxConcurrent: 1,
   fallbackCooldownMs: 60000,
   leaseMs: 120000,
