@@ -1,4 +1,5 @@
 export interface Installation {
+  windows?: boolean;
   state: "missing" | "update" | "repair" | "current";
   revision: string;
   version: string;
@@ -14,10 +15,13 @@ export interface Installation {
   previousSocket: string | null;
   previousId: string | null;
 }
-export function unpackedId(directory: string): string;
+export function unpackedId(directory: string, platform?: NodeJS.Platform): string;
 export function createInstaller(options?: {
   project?: string;
   userHome?: string;
+  local?: string;
+  registry?: { read: () => string | null; write: (value: string | null) => void };
+  windowsLauncher?: string;
   node?: string;
   platform?: NodeJS.Platform;
   manual?: { extensionId: string; socketPath: string };

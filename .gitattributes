@@ -1,0 +1,4 @@
+*.cmd text eol=crlf
+*.command text eol=lf
+*.mjs text eol=lf
+prompts/role-valuation.md text eol=lf

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import path from "node:path";
+import { bridgeAddress } from "../native/cbg-access/windows-bridge.mjs";
 import { ExtensionNativeRuntime } from "./adapters/extension-native";
 import type { ActionPlan } from "./adapters/contracts";
 import { officialGovernor } from "./official-access";
@@ -73,7 +73,7 @@ export async function nativeAccess(db?: DatabaseSync) {
     cache.fence = governor.acquireOwner(cache.owner);
     cache.adapter = new ExtensionNativeRuntime({
       db,
-      socketPath: path.resolve("data/cbg-access.sock"),
+      socketPath: bridgeAddress(process.cwd()),
       stopEpoch: () => governor.read().stopEpoch,
       detailReadBudgetMs: () => governor.read().policy.detailReadBudgetMs,
       accessReady: () => governor.read().state === "ready",
@@ -190,7 +190,7 @@ export async function nativeBrowserState(
   const ready = loggedIn && !!snapshot?.listing && snapshot?.listingCommitted === true;
   return {
     connected: status?.connected === true,
-    title: snapshot?.title ?? "扩展与 macOS 输入",
+    title: snapshot?.title ?? "扩展与系统输入",
     url: snapshot?.url ?? "",
     serverName: "",
     isLoggedIn: loggedIn,

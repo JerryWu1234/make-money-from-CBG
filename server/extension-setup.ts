@@ -1,4 +1,5 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import { createInstaller, type Installation } from "../native/cbg-access/installation.mjs";
 import { browserBusyError, browserControl, browserSettings } from "./browser-settings";
@@ -70,7 +71,7 @@ export async function runSetupAction(input: Record<string, unknown>) {
         (confirmMigration !== undefined && typeof confirmMigration !== "boolean")))
   )
     throw new Error("扩展设置操作无效");
-  if (process.platform !== "darwin") throw new Error("扩展通路仅支持 macOS");
+  if (!["darwin", "win32"].includes(process.platform)) throw new Error("当前系统不支持扩展通路");
   const busy = await occupied();
   if (busy()) throw browserBusyError("正在执行任务或修改浏览器设置，请稍后重试");
   if (action === "install") {
@@ -87,6 +88,22 @@ export async function runSetupAction(input: Record<string, unknown>) {
   if (action === "open-home") {
     if (browserSettings().accessAdapter !== "extension-native") throw new Error("请先启用扩展通路");
     await openNativeCbgPage();
+    return;
+  }
+  if (process.platform === "win32") {
+    if (action !== "open-folder") throw new Error("Windows 无需打开 macOS 授权面板");
+    await new Promise<void>((resolve, reject) => {
+      const child = spawn(
+        join(process.env.SystemRoot || "C:\\Windows", "explorer.exe"),
+        [disk.extension],
+        { stdio: "ignore", windowsHide: true },
+      );
+      child.once("error", reject);
+      child.once("spawn", () => {
+        child.unref();
+        resolve();
+      });
+    });
     return;
   }
   if (action === "open-folder" || action === "show-node") {

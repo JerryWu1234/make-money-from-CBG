@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { lstat, readFile, readdir, rmdir, unlink } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
+import { windowsOpenFiles } from "../scripts/windows.mjs";
 import { diagnostics } from "./diagnostics";
 
 const execute = promisify(execFile);
@@ -81,6 +82,7 @@ function filePath(directory: string, name: string) {
   return file;
 }
 async function openFiles(directory: string): Promise<string[]> {
+  if (process.platform === "win32") return windowsOpenFiles(directory);
   const names = (output: string) =>
     output
       .split("\n")

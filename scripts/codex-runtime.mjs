@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { promisify } from "node:util";
 
+import { ensureRuntime, windowsOpenFiles } from "./windows.mjs";
 const run = promisify(execFile);
 const runtimeKey = Symbol.for("cbg.codex-runtime.v1");
 const generatedDirectories = new Set([
@@ -56,14 +57,17 @@ async function acquireLock(path) {
   }
   // flock is held by the helper until this process closes its pipe. An abrupt
   // parent exit also closes the pipe, so no stale PID lock needs to be deleted.
+  const windows = process.platform === "win32";
   const helper = spawn(
-    "perl",
-    [
-      "-e",
-      'use Fcntl qw(:flock); $|=1; open my $lock, ">>", $ARGV[0] or die "Cannot open service lock: $!\\n"; flock($lock, LOCK_EX | LOCK_NB) or exit 75; print "LOCKED\\n"; while (sysread(STDIN, my $buffer, 4096)) {}',
-      path,
-    ],
-    { stdio: ["pipe", "pipe", "pipe"] },
+    windows ? ensureRuntime() : "perl",
+    windows
+      ? ["--lock", path]
+      : [
+          "-e",
+          'use Fcntl qw(:flock); $|=1; open my $lock, ">>", $ARGV[0] or die "Cannot open service lock: $!\\n"; flock($lock, LOCK_EX | LOCK_NB) or exit 75; print "LOCKED\\n"; while (sysread(STDIN, my $buffer, 4096)) {}',
+          path,
+        ],
+    { stdio: ["pipe", "pipe", "pipe"], windowsHide: true },
   );
   let exited = false;
   let stderr = "";
@@ -83,7 +87,14 @@ async function acquireLock(path) {
       };
       helper.stdout.on("data", ready);
       helper.once("error", (error) =>
-        reject(new Error("无法取得 Codex 服务锁，请检查本机 Perl", { cause: error })),
+        reject(
+          new Error(
+            windows
+              ? "无法取得 Windows 服务锁，请检查 .NET Framework 4.8"
+              : "无法取得 Codex 服务锁，请检查本机 Perl",
+            { cause: error },
+          ),
+        ),
       );
       helper.once("close", (code) =>
         reject(
@@ -115,6 +126,11 @@ async function acquireLock(path) {
 }
 
 async function assertNoWriters(directory, { timeoutMs = 10_000 } = {}) {
+  if (process.platform === "win32") {
+    if ((await windowsOpenFiles(directory, timeoutMs)).length)
+      throw new Error("Codex 运行目录仍被占用，请先关闭旧服务和残留 Codex");
+    return;
+  }
   let output;
   try {
     const result = await run("lsof", ["-nP", "-Fpn", "+D", directory], {

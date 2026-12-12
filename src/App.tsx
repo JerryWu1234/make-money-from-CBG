@@ -206,7 +206,7 @@ export function App() {
         <header className="card-header">
           <div className="badge">
             {nativeMode
-              ? "扩展自动读取 · macOS 输入"
+              ? "扩展自动读取 · 系统输入"
               : browserMode === "dedicated"
                 ? "项目专用浏览器 · 保存登录状态"
                 : "在本页完成 · 复用日常浏览器登录状态"}

@@ -191,7 +191,7 @@ export function BrowserSettings({
               }}
             >
               <option value="playwright">现有浏览器通路</option>
-              <option value="extension-native">扩展读取与 macOS 输入</option>
+              <option value="extension-native">扩展读取与系统输入</option>
             </select>
           </label>
           {settings?.accessAdapter !== "extension-native" && (

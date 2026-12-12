@@ -153,6 +153,8 @@ export default defineConfig({
       // parent workspace includes it in Vite's default allow list.
       deny: [
         ".env",
+        "**/*.cbgmail",
+        "**/CBGAccess/host.json",
         ".env.*",
         "*.{crt,pem,key,p12,pfx,cer,der}",
         ".npmrc",

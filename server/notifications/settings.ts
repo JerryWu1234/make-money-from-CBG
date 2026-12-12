@@ -20,11 +20,10 @@ export type EmailStatus = Omit<EmailSettings, "appPassword"> & {
 };
 
 export class EmailError extends Error {
-  constructor(
-    message: string,
-    readonly status = 400,
-  ) {
+  readonly status: number;
+  constructor(message: string, status = 400) {
     super(message);
+    this.status = status;
   }
 }
 
@@ -72,7 +71,10 @@ export type EmailVault = Pick<AsyncEntry, "getPassword" | "setPassword" | "delet
 
 // One atomic keychain item per project. No credentials in SQLite, Vite's root or log exports.
 export async function openEmailVault(): Promise<EmailVault> {
-  const { AsyncEntry } = await import("@napi-rs/keyring");
+  return projectEmailVault((await import("@napi-rs/keyring")).AsyncEntry);
+}
+
+export function projectEmailVault(Entry: typeof AsyncEntry): EmailVault {
   const project = createHash("sha256").update(realpathSync(process.cwd())).digest("hex");
-  return new AsyncEntry("make-money-from-cbg.gmail", project);
+  return new Entry("make-money-from-cbg.gmail", project);
 }

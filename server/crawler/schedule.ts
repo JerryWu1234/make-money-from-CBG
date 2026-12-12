@@ -37,6 +37,31 @@ const driver: ScanDriver = {
   browserStatus: checkCbgStatus,
   openBrowser: openCbg,
   notifyLogin: () => {
+    if (process.platform === "win32") {
+      const notice = [
+        "Add-Type -AssemblyName System.Windows.Forms",
+        "Add-Type -AssemblyName System.Drawing",
+        "$n = New-Object System.Windows.Forms.NotifyIcon",
+        "$n.Icon = [System.Drawing.SystemIcons]::Information",
+        "$n.Visible = $true",
+        "try { $n.ShowBalloonTip(8000,'藏宝阁定时扫描','请打开本地采集页面扫码登录。','Info'); Start-Sleep -Seconds 9 } finally { $n.Dispose() }",
+      ].join("; ");
+      execFile(
+        (process.env.SystemRoot || "C:\\Windows") +
+          "\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-EncodedCommand",
+          Buffer.from(notice, "utf16le").toString("base64"),
+        ],
+        { windowsHide: true, timeout: 15000 },
+        (error) => {
+          if (error) diagnostics.record("scan.login_notice_error", { error });
+        },
+      );
+      return;
+    }
     if (process.platform !== "darwin") return;
     execFile(
       "osascript",

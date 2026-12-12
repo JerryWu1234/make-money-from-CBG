@@ -146,6 +146,7 @@ export function ExtensionSetup({
   const disk = data?.disk,
     check = data?.check,
     auth = check?.permissions;
+  const windows = disk?.windows === true;
   const current = disk?.state === "current";
   const connected = check?.connection === "online";
   const busy = locked || !!data?.busy;
@@ -196,7 +197,9 @@ export function ExtensionSetup({
       await navigator.clipboard.writeText(text);
       setNotice("已复制 " + text);
     } catch {
-      setNotice("请选中下方地址或目录，按 ⌘C 复制。");
+      setNotice(
+        windows ? "请选中下方地址或目录，按 Ctrl+C 复制。" : "请选中下方地址或目录，按 ⌘C 复制。",
+      );
     }
   };
   const actionButton = (action: SetupAction | "enable", label: string, primary = false) => (
@@ -214,6 +217,22 @@ export function ExtensionSetup({
     const access = type === "accessibility";
     const grant = access ? auth?.accessibility : auth?.inputMonitoring;
     const failed = !access && grant === true && auth?.inputMonitorActive === false;
+    if (windows)
+      return (
+        <Row
+          title={access ? "Windows 窗口识别" : "鼠标和键盘接管"}
+          flag={failed || grant === false ? "不可用" : grant ? "已就绪" : "待检测"}
+          passed={grant === true && !failed}
+          attention={failed || grant === false}
+          description={
+            failed || grant === false
+              ? "请用同一普通用户启动 Chrome 和助手，在已解锁的桌面重新加载扩展。"
+              : access
+                ? "通过 Windows UI 自动化核对前台 Chrome 和页面控件。"
+                : "任务中检测到你使用鼠标或键盘时暂停自动输入。"
+          }
+        />
+      );
     const name = access ? "辅助功能" : "输入监控";
     return (
       <Row
@@ -410,7 +429,10 @@ export function ExtensionSetup({
                 <p>
                   在 Chrome 地址栏打开 <code>chrome://extensions</code>，开启「开发者模式」。
                 </p>
-                <p>首次安装请选择「加载已解压的扩展程序」，按 ⇧⌘G 粘贴下面的目录。</p>
+                <p>
+                  首次安装请选择「加载已解压的扩展程序」，{windows ? "在文件夹地址栏" : "按 ⇧⌘G"}
+                  粘贴下面的目录。
+                </p>
                 <code>{disk.extension}</code>
                 <div className="setup-buttons">
                   <button type="button" onClick={() => void copy("chrome://extensions")}>
@@ -419,10 +441,11 @@ export function ExtensionSetup({
                   <button type="button" onClick={() => void copy(disk.extension)}>
                     复制目录
                   </button>
-                  {actionButton("open-folder", "在访达中显示")}
+                  {actionButton("open-folder", windows ? "在文件资源管理器中打开" : "在访达中显示")}
                 </div>
                 <p>
-                  已安装时，点击「CBG 本地只读采集桥」的重新加载按钮。随后按 ⌘R
+                  已安装时，点击「CBG 本地只读采集桥」的重新加载按钮。随后按{" "}
+                  {windows ? "Ctrl+R" : "⌘R"}
                   刷新已打开的藏宝阁标签页。
                 </p>
               </details>
@@ -436,7 +459,9 @@ export function ExtensionSetup({
             attention={connected && !ready}
             flag={check?.page ? pageText[check.page][0] : "待检测"}
             description={
-              check?.page ? pageText[check.page][1] : "分别确认本地连接、官网页面和登录状态。"
+              check?.page
+                ? pageText[check.page][1].replace("⌘R", windows ? "Ctrl+R" : "⌘R")
+                : "分别确认本地连接、官网页面和登录状态。"
             }
           >
             {connected && check.page === "closed" && (
@@ -460,7 +485,9 @@ export function ExtensionSetup({
               <p>当前项目连接</p>
               <code>{disk.socketPath}</code>
             </details>
-            <small>普通采集无需屏幕录制权限</small>
+            <small>
+              {windows ? "采集时请保持桌面解锁、Chrome 在前台" : "普通采集无需屏幕录制权限"}
+            </small>
           </footer>
         </>
       )}

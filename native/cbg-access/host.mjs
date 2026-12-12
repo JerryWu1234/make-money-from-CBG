@@ -5,19 +5,32 @@ import path from "node:path";
 import os from "node:os";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { connectPipe } from "./windows-bridge.mjs";
 import { randomUUID } from "node:crypto";
 import { CommandAuthority, ResumeAcknowledgement } from "./command-authority.mjs";
 import { ActivityAuthority } from "./activity-authority.mjs";
 
 const directory = path.dirname(fileURLToPath(import.meta.url));
-const configPath = path.join(os.homedir(), "Library/Application Support/CBGAccess/host.json");
+const windows = process.platform === "win32";
+const configPath = windows
+  ? path.join(directory, "host.json")
+  : path.join(os.homedir(), "Library/Application Support/CBGAccess/host.json");
 const stat = fs.statSync(configPath);
-if ((stat.mode & 0o077) !== 0 || stat.uid !== process.getuid())
+if (!windows && ((stat.mode & 0o077) !== 0 || stat.uid !== process.getuid()))
   throw new Error("Native host configuration must be owned by the current user, mode 0600");
 const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
 if (process.argv[2] !== `chrome-extension://${config.extensionId}/`)
   throw new Error("Unapproved extension");
-const socket = net.connect(config.socketPath);
+if (
+  windows &&
+  (!/^cbg-input-[\da-f]{16}\.exe$/.test(config.helper) ||
+    !/^\\\\\.\\pipe\\cbg-access-[a-f0-9]{32}$/.test(config.socketPath))
+)
+  throw new Error("Invalid Windows bridge configuration");
+const socket = windows
+  ? connectPipe(config.socketPath, config.pipeKey)
+  : net.connect(config.socketPath);
+socket.setEncoding?.("utf8");
 const authority = new CommandAuthority(randomUUID());
 const activities = new ActivityAuthority();
 let lastCompletedActionId = null;
@@ -38,7 +51,10 @@ const native = (value) => {
   process.stdout.write(Buffer.concat([header, body]));
 };
 const server = (value) => socket.write(`${JSON.stringify(value)}\n`);
-const helper = spawn(path.join(directory, "cbg-input"), [], { stdio: ["pipe", "pipe", "pipe"] });
+const helper = spawn(path.join(directory, windows ? config.helper : "cbg-input"), [], {
+  windowsHide: true,
+  stdio: ["pipe", "pipe", "pipe"],
+});
 const writeHelper = (message) => {
   if (exiting) return;
   if (!helperReady) {
@@ -69,6 +85,8 @@ const resumeAck = (actionId, record, source, result) => {
   server({ kind: "input-result", actionId, posted: false, ...merged });
   if (!merged.ok) stop("native-resume-denied");
 };
+helper.stdout.setEncoding?.("utf8");
+helper.stdin.on?.("error", () => exit());
 helper.stdout.on("data", (data) => {
   if (exiting) return;
   helperBuffer += data;
@@ -167,7 +185,7 @@ const stop = (reason, inputPreemption) => {
   authority.stop();
   helperQueue.length = 0;
   invalidatePending("host-stop-invalidated");
-  if (helperReady) helper.kill("SIGUSR1");
+  if (helperReady && !windows) helper.kill("SIGUSR1");
   writeHelper({
     command: "stop",
     hostGeneration: authority.generation,
@@ -181,7 +199,7 @@ const stop = (reason, inputPreemption) => {
     ...(inputPreemption ? { inputPreemption } : {}),
   });
 };
-socket.on("connect", () =>
+socket.on(windows ? "secureConnect" : "connect", () =>
   server({ kind: "host-hello", version: 1, build: config.build, extensionId: config.extensionId }),
 );
 socket.on("data", (data) => {
