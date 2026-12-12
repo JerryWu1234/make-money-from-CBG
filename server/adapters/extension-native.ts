@@ -16,6 +16,7 @@ import {
 import { chmodSync, existsSync, lstatSync, mkdirSync, unlinkSync } from "node:fs";
 import net, { type Socket, type Server } from "node:net";
 import path from "node:path";
+import { setTimeout as wait } from "node:timers/promises";
 import type { DatabaseSync } from "node:sqlite";
 import { EventEmitter } from "node:events";
 import { BridgeStore, validateBridgeEnvelope } from "./bridge-store";
@@ -28,12 +29,20 @@ import {
   type PageSnapshot,
   type SemanticTarget,
   type UiDriver,
+  LocalDetailReadError,
   UnsupportedAdapterOperation,
 } from "./contracts";
-import { parseListing } from "../crawler/listing";
-import type { CrawlSource, Listing, RoleDetail } from "../crawler/types";
+import { parseListing, parseWebRoleListing } from "../crawler/listing";
+import {
+  SellingOrderUnavailableError,
+  type CrawlSource,
+  type Listing,
+  type RoleDetail,
+} from "../crawler/types";
+
 import { CaptureDeadlineError } from "../crawler/capture-readiness";
 import { classifyBusinessResponse } from "../access/response-classifier";
+import { diagnostics } from "../diagnostics";
 import { collectNativeDetail } from "./native-capture";
 import { ROLE_SERVER_TYPES } from "../role-search";
 import {
@@ -42,6 +51,75 @@ import {
   type RoleDiagnosticControl,
   type RoleDiagnosticField,
 } from "../query-health/role-list-diagnostics";
+
+class ListingAvatarChangedError extends Error {
+  constructor() {
+    super("官网角色头像位置在校验期间变化");
+  }
+}
+
+class DetailTargetChangedError extends LocalDetailReadError {
+  constructor(readonly reason: string) {
+    super(`当前详情控件未通过原生读取校验（${reason}）`);
+  }
+}
+
+class RefreshButtonUnverifiedError extends UnsupportedAdapterOperation {}
+
+function currentRoleListing(page: PageSnapshot) {
+  if (
+    page.access !== "normal" ||
+    page.authenticated !== true ||
+    page.loading ||
+    !page.visible ||
+    !page.listingCommitted ||
+    page.webSearch?.stage !== "results" ||
+    !page.url.startsWith("https://xyq.cbg.163.com/web/advance/search?")
+  )
+    return undefined;
+  return page.listing;
+}
+
+function currentRoleRow(page: PageSnapshot, target: SemanticTarget) {
+  if (target.kind !== "listing-detail") return undefined;
+  return currentRoleListing(page)?.items.find(
+    (row) => row.serverId === target.serverId && row.eid === target.eid,
+  );
+}
+
+function localDetailReadRejection(target: SemanticTarget, page: PageSnapshot, reason: string) {
+  if (
+    page.access !== "normal" ||
+    page.loading ||
+    !page.productIdentity ||
+    !page.detail ||
+    !page.url.startsWith("https://xyq.cbg.163.com/web/equip/")
+  )
+    return false;
+  const control = target.kind === "scroll" ? target.toward : target;
+  if (
+    !control ||
+    ![
+      "inspect-item",
+      "detail-entry",
+      "detail-tab",
+      "detail-subtab",
+      "dismiss-detail-tooltip",
+    ].includes(control.kind)
+  )
+    return false;
+  return [
+    "occluded:target",
+    "unsupported:target-size-or-horizontal-position",
+    "unsupported:detail-pointer-rest",
+    "target-changed",
+    "native-detail-pointer-rest-unverified",
+    "native-page-ax-read-failed",
+    "native-hit-bounds-mismatch",
+    "native-target-semantic-mismatch",
+    "native-scroll-target-unverified",
+  ].includes(reason);
+}
 
 const textValue = (value: unknown, fallback = "") =>
   typeof value === "string" ? value.slice(0, 2000) : fallback;
@@ -672,6 +750,12 @@ export class ExtensionNativeRuntime implements PageObserver, UiDriver {
     socket.on("close", () => {
       if (this.socket !== socket) return;
       this.socket = undefined;
+      this.cancelUserFocus();
+      this.pageId = null;
+      this.currentBinding = undefined;
+      this.pageBindings.clear();
+      this.pageContexts.clear();
+      this.snapshots.clear();
       if (this.workflowActivity)
         void this.failActivity("宿主连接中断，输入结果须人工核验", this.workflowActivity.lease);
       else void this.stop("宿主连接中断，输入结果须人工核验");
@@ -701,6 +785,10 @@ export class ExtensionNativeRuntime implements PageObserver, UiDriver {
       return;
     }
     if (message.kind === "host-status") {
+      diagnostics.record("native.host_status", {
+        reason: message.reason,
+        inputPreemption: message.inputPreemption,
+      });
       this.cancelUserFocus();
       const activity = this.detachActivity(String(message.reason));
       if (message.reason !== "server-stop") this.idle = false;
@@ -792,7 +880,25 @@ export class ExtensionNativeRuntime implements PageObserver, UiDriver {
     }
     if (result === "new") {
       if (envelope.kind === "status") {
-        const payload = envelope.payload as Record<string, unknown>;
+        const announcement = envelope.payload as Record<string, unknown>;
+        const opening = this.activePlan;
+        const binding = this.currentBinding;
+        const linkedContext = binding && this.pageContexts.get(binding.pageId);
+        const sameDetailDocument =
+          announcement.bound === true &&
+          opening?.target.kind === "listing-detail" &&
+          binding &&
+          binding.pageId !== opening.pageId &&
+          binding.pageId === announcement.pageId &&
+          binding.pageGeneration === announcement.pageGeneration &&
+          binding.tabId === announcement.tabId &&
+          binding.windowId === announcement.windowId &&
+          binding.connectionEpoch === envelope.connectionEpoch &&
+          linkedContext?.queryId === opening.queryId &&
+          linkedContext.runId === opening.runId;
+        // A redundant announcement of the already-linked child must not rotate
+        // the authorization epoch while its click receipt is being verified.
+        const payload = sameDetailDocument ? { ...announcement, bound: false } : announcement;
         if (
           (payload.bound ||
             (payload.navigated && this.activePlan?.actionId === payload.actionId)) &&
@@ -839,8 +945,17 @@ export class ExtensionNativeRuntime implements PageObserver, UiDriver {
             binding.tabId === payload.tabId &&
             binding.windowId === payload.windowId &&
             binding.bindingEpoch === payload.bindingEpoch
-          )
+          ) {
             await this.stop(textValue(payload.reason, "扩展停止"));
+            if (payload.reason === "bound-tab-closed") {
+              this.currentBinding = undefined;
+              this.pageId = null;
+              this.snapshots.clear();
+              this.pageContexts.clear();
+              this.pageBindings.delete(binding.pageId);
+              this.cancelUserFocus();
+            }
+          }
         } else if (
           payload.bound &&
           typeof payload.pageId === "string" &&
@@ -867,7 +982,10 @@ export class ExtensionNativeRuntime implements PageObserver, UiDriver {
             context: { ...boundContext, pageId: payload.pageId },
           })
             .then((result) => {
-              if (!result.ok) throw new Error(textValue(result.error, "宿主绑定失败"));
+              if (!result.ok) {
+                diagnostics.record("native.bind_resume_failed", { error: result.error });
+                throw new Error(textValue(result.error, "宿主绑定失败"));
+              }
               if (
                 this.pageContexts.get(String(payload.pageId)) !== boundContext ||
                 this.options.stopEpoch() !== boundContext.stopEpoch
@@ -984,6 +1102,11 @@ export class ExtensionNativeRuntime implements PageObserver, UiDriver {
       snapshot.market = input.market as PageSnapshot["market"];
     if (input.petProof && typeof input.petProof === "object")
       snapshot.petProof = input.petProof as PageSnapshot["petProof"];
+    if (input.webDetailEvidence && typeof input.webDetailEvidence === "object") {
+      const evidence = input.webDetailEvidence as Record<string, unknown>;
+      snapshot.webRoleDetailReady =
+        evidence.routeMatches === true && evidence.roleBoxReady === true;
+    }
     if (input.productRevision && typeof input.productRevision === "string")
       snapshot.productRevision = input.productRevision;
     if (input.controls && typeof input.controls === "object")
@@ -999,6 +1122,33 @@ export class ExtensionNativeRuntime implements PageObserver, UiDriver {
     if (input.roleQueryDimensions && typeof input.roleQueryDimensions === "object")
       snapshot.roleQueryDimensions =
         input.roleQueryDimensions as PageSnapshot["roleQueryDimensions"];
+    if (input.webSearch && typeof input.webSearch === "object") {
+      const ws = input.webSearch as Record<string, unknown>;
+      if (
+        ["home", "form", "results"].includes(String(ws.stage)) &&
+        typeof ws.hasNavButton === "boolean" &&
+        typeof ws.hasSubmitButton === "boolean" &&
+        Number.isSafeInteger(ws.resultCount) &&
+        Number(ws.resultCount) >= 0
+      ) {
+        const serverAges = Array.isArray(ws.serverAges)
+          ? ws.serverAges.filter((age): age is "1" | "2" | "3" =>
+              ["1", "2", "3"].includes(String(age)),
+            )
+          : undefined;
+        const sortOrders = Array.isArray(ws.sortOrders)
+          ? ws.sortOrders.map((item) => String(item)).filter(Boolean)
+          : undefined;
+        snapshot.webSearch = {
+          stage: ws.stage as "home" | "form" | "results",
+          hasNavButton: ws.hasNavButton,
+          hasSubmitButton: ws.hasSubmitButton,
+          resultCount: Number(ws.resultCount),
+          ...(serverAges ? { serverAges } : {}),
+          ...(sortOrders ? { sortOrders } : {}),
+        };
+      }
+    }
     if (Array.isArray(input.business))
       snapshot.business = input.business.slice(-12) as PageSnapshot["business"];
     if (input.listing && typeof input.listing === "object") {
@@ -1008,7 +1158,7 @@ export class ExtensionNativeRuntime implements PageObserver, UiDriver {
         order: string;
         serverType: string;
         items: {
-          href: string;
+          href?: string;
           attrs: Record<string, string>;
           summary: unknown;
           raw?: Record<string, unknown>;
@@ -1031,7 +1181,10 @@ export class ExtensionNativeRuntime implements PageObserver, UiDriver {
         totalPages: listing.totalPages,
         order: listing.order,
         items: listing.items.map((item) =>
-          parseListing(item.href, item.attrs, item.summary, listing.order, item.raw),
+          url.pathname === "/web/advance/search" &&
+          url.searchParams.get("search_type") === "overall_search_role"
+            ? parseWebRoleListing(item.attrs, listing.order, item.raw)
+            : parseListing(item.href || "", item.attrs, item.summary, listing.order, item.raw),
         ),
       };
     }
@@ -1130,6 +1283,21 @@ export class ExtensionNativeRuntime implements PageObserver, UiDriver {
   async nativeStatus() {
     return this.request({ kind: "command", command: "status", actionId: randomUUID() });
   }
+  /** Reuse (and optionally focus) an existing CBG tab instead of opening a duplicate browser tab. */
+  async openOrFocusCbgTab(focus = true): Promise<boolean> {
+    if (!this.status().connected) return false;
+    try {
+      const result = await this.request({
+        kind: "command",
+        command: "open-cbg",
+        actionId: randomUUID(),
+        focus,
+      });
+      return result.ok === true && result.reused === true;
+    } catch {
+      return false;
+    }
+  }
   /** Explicit user task preparation only. This does not grant input authority. */
   async focusBoundPage(): Promise<{ id: string }> {
     const binding = this.currentBinding;
@@ -1209,13 +1377,17 @@ export class ExtensionNativeRuntime implements PageObserver, UiDriver {
     )
       throw new Error("官网聚焦状态已失效，请重新开始当前任务");
   }
-  async execute(plan: ActionPlan, signal?: AbortSignal): Promise<PageSnapshot> {
+  async execute(
+    plan: ActionPlan,
+    signal?: AbortSignal,
+    recheckRefresh = false,
+  ): Promise<PageSnapshot> {
     const workflow = nativeWorkflowActivity();
     if (workflow?.driver !== this.activity) {
       const local = signal || new AbortController().signal;
       return nativeWorkflowScope()
-        ? withNativeActivity(this.activity, local, () => this.execute(plan, local))
-        : withNativeWorkflow(local, () => this.execute(plan, local), {
+        ? withNativeActivity(this.activity, local, () => this.execute(plan, local, recheckRefresh))
+        : withNativeWorkflow(local, () => this.execute(plan, local, recheckRefresh), {
             context: () => undefined,
             activity: this.activity,
           });
@@ -1245,7 +1417,8 @@ export class ExtensionNativeRuntime implements PageObserver, UiDriver {
     const target = plan.target;
     const alreadySatisfied =
       target.kind === "detail-tab"
-        ? before.detail?.tabs[0]?.name === target.name
+        ? !before.url.startsWith("https://xyq.cbg.163.com/web/equip/") &&
+          before.detail?.tabs[0]?.name === target.name
         : target.kind === "detail-subtab"
           ? before.detail?.tabs[0]?.name === `${target.parent} / ${target.name}`
           : target.kind === "detail-entry"
@@ -1292,7 +1465,9 @@ export class ExtensionNativeRuntime implements PageObserver, UiDriver {
                             (choice) => !choice.selected || ["", "0"].includes(choice.value),
                           ),
                         )
-                      : false;
+                      : target.kind === "query" && target.stage === "web-server-age" && !!target.age
+                        ? before.webSearch?.serverAges?.includes(target.age) === true
+                        : false;
     if (alreadySatisfied) return before; // Read-only preparation; submit/page/refresh still need a new commit.
     let preflightError: Error | undefined;
     const outcome = await this.options.runAction(
@@ -1333,21 +1508,73 @@ export class ExtensionNativeRuntime implements PageObserver, UiDriver {
           const dispatchedAt = Date.now();
           const result = await this.request({ kind: "command", command: "execute", plan });
           if (!result.ok) {
+            diagnostics.record("native.input_rejected", {
+              actionId: plan.actionId,
+              target: plan.target,
+              error: result.error,
+              posted: result.posted,
+              detail: result.detail,
+            });
             if (result.posted === false) {
-              preflightError = new UnsupportedAdapterOperation(
-                textValue(result.error, "原生输入预检"),
-              );
+              const reason = textValue(result.error, "原生输入预检");
+              const change = reason === "target-changed" ? textValue(result.detail) : "";
+              const local = localDetailReadRejection(plan.target, before, reason);
+              const detailTargetChanged =
+                ["detail-entry", "detail-tab", "inspect-item"].includes(plan.target.kind) &&
+                (!change || change === "target-rect-changed") &&
+                [
+                  "target-changed",
+                  "native-page-ax-read-failed",
+                  "native-hit-bounds-mismatch",
+                  "native-target-semantic-mismatch",
+                ].includes(reason);
+              const avatarTarget = plan.target.kind === "scroll" ? plan.target.toward : plan.target;
+              const avatarChanged =
+                ["target-changed", "occluded:target", "unsupported:target-not-unique"].includes(
+                  reason,
+                ) || reason === "native-scroll-target-unverified";
+              const retryAvatar =
+                avatarChanged && avatarTarget && currentRoleRow(before, avatarTarget);
+              const refreshUnverified =
+                recheckRefresh &&
+                plan.target.kind === "refresh-list" &&
+                plan.target.url === before.url &&
+                reason === "native-query-semantic-mismatch" &&
+                !!currentRoleListing(before);
+              preflightError = local
+                ? detailTargetChanged
+                  ? new DetailTargetChangedError(change || reason)
+                  : new LocalDetailReadError(
+                      `当前详情控件未通过原生读取校验（${change || reason}）`,
+                    )
+                : retryAvatar
+                  ? new ListingAvatarChangedError()
+                  : refreshUnverified
+                    ? new RefreshButtonUnverifiedError(reason)
+                    : new UnsupportedAdapterOperation(reason);
               this.store.result(plan.actionId, {
                 state: "not_dispatched",
                 error: String(result.error),
+                ...(change ? { detail: change } : {}),
               });
-              await this.stop(preflightError.message);
+              if (!local && !retryAvatar && !refreshUnverified)
+                await this.stop(preflightError.message);
               return before;
             }
             throw new Error(textValue(result.error, "原生输入失败"));
           }
+          if (plan.target.kind === "scroll" && result.scrollAnchorRecovery)
+            diagnostics.record("native.scroll_anchor_recovered", {
+              actionId: plan.actionId,
+              detail: result.scrollAnchorRecovery,
+            });
           const inputPostedAt = Date.now();
           const inputConfirmedAt = inputPostedAt;
+          const unnamedPetAccessory =
+            plan.target.kind === "inspect-item" &&
+            !plan.target.name &&
+            plan.target.location === "RolePetShipin" &&
+            /^\d+$/.test(plan.target.modelId);
           const priorRequests = new Set(before.business?.map((event) => event.requestId));
           const priorEvents = new Set(before.business?.map((event) => event.eventId));
           const freshMarketCommit = (value: PageSnapshot) => {
@@ -1429,16 +1656,27 @@ export class ExtensionNativeRuntime implements PageObserver, UiDriver {
                   value.listingCommit?.actionId === plan.actionId
                 );
               }
-              if (plan.expected.kind === "detail")
+              if (plan.expected.kind === "detail") {
+                const child = this.pageBindings.get(value.context.pageId);
                 return (
+                  (plan.target.kind !== "listing-detail" ||
+                    (result.posted === true &&
+                      !!fromBinding &&
+                      !!child &&
+                      child.tabId !== fromBinding.tabId &&
+                      child.windowId === fromBinding.windowId &&
+                      child.bindingEpoch === fromBinding.bindingEpoch &&
+                      child.connectionEpoch === fromBinding.connectionEpoch)) &&
                   value.productIdentity?.serverId === plan.expected.serverId &&
                   value.productIdentity.eid === plan.expected.eid
                 );
+              }
               if (plan.target.kind === "detail-tab")
                 return (
-                  value.detail?.tabs.some(
+                  result.posted === true &&
+                  !!value.detail?.tabs.some(
                     (tab) => plan.target.kind === "detail-tab" && tab.name === plan.target.name,
-                  ) || false
+                  )
                 );
               if (plan.target.kind === "detail-subtab")
                 return (
@@ -1457,12 +1695,32 @@ export class ExtensionNativeRuntime implements PageObserver, UiDriver {
                       : "selectedChild";
                 return value.controls?.[key] === plan.target.index;
               }
-              if (plan.target.kind === "inspect-item")
+              if (plan.target.kind === "inspect-item") {
+                if (unnamedPetAccessory)
+                  return (
+                    result.posted === true &&
+                    value.context.pageId === before.context.pageId &&
+                    value.context.pageGeneration === before.context.pageGeneration &&
+                    value.url === before.url &&
+                    !!before.productIdentity &&
+                    value.productIdentity?.serverId === before.productIdentity.serverId &&
+                    value.productIdentity?.eid === before.productIdentity.eid &&
+                    !!before.productRevision &&
+                    value.productRevision === before.productRevision &&
+                    before.controls?.selectedPet != null &&
+                    value.controls?.selectedPet === before.controls.selectedPet &&
+                    value.targetObservation?.actionId === plan.actionId &&
+                    (!!value.detail?.tabs.some((tab) => tab.tooltips.length) ||
+                      Date.parse(value.context.observedAt) >= inputPostedAt + 1500)
+                  );
                 return !!value.detail?.tabs.some((tab) =>
                   tab.tooltips.some(
                     (tip) => plan.target.kind === "inspect-item" && tip.includes(plan.target.name),
                   ),
                 );
+              }
+              if (plan.target.kind === "dismiss-detail-tooltip")
+                return !!value.detail && value.detail.tabs.every((tab) => !tab.tooltips.length);
               if (plan.target.kind === "market-entry")
                 return value.market?.category === plan.target.category;
               if (plan.target.kind === "market-field")
@@ -1535,6 +1793,29 @@ export class ExtensionNativeRuntime implements PageObserver, UiDriver {
                 );
               if (plan.target.kind === "query-field")
                 return value.roleQueryControls?.[plan.target.field]?.value === plan.target.value;
+              if (plan.target.kind === "query" && plan.expected.kind === "changed") {
+                const parsedUrl = new URL(value.url);
+                if (plan.target.stage === "web-nav")
+                  return (
+                    parsedUrl.pathname.startsWith("/web/advance/search") &&
+                    (value.webSearch?.hasSubmitButton === true ||
+                      value.webSearch?.stage === "results")
+                  );
+                if (plan.target.stage === "web-server-age")
+                  return (
+                    parsedUrl.pathname.startsWith("/web/advance/search") &&
+                    !!plan.target.age &&
+                    value.webSearch?.serverAges?.includes(plan.target.age) === true
+                  );
+                if (plan.target.stage === "web-submit")
+                  return (
+                    parsedUrl.pathname.startsWith("/web/advance/search") &&
+                    value.webSearch?.stage === "results" &&
+                    value.listingCommitted === true &&
+                    value.listing?.page === 1 &&
+                    value.listingCommit?.actionId === plan.actionId
+                  );
+              }
               return false; // No generic mutation or sent-event success counts as a confirmed business result.
             },
             {
@@ -1542,7 +1823,8 @@ export class ExtensionNativeRuntime implements PageObserver, UiDriver {
                 plan.expected.kind === "detail" ||
                 plan.target.kind === "return-to-list" ||
                 plan.target.kind === "refresh-list" ||
-                plan.target.kind === "market-entry"
+                plan.target.kind === "market-entry" ||
+                (plan.target.kind === "query" && plan.target.stage === "web-nav")
                   ? ""
                   : plan.pageId,
               after: before.revision,
@@ -1640,10 +1922,95 @@ export class ExtensionNativeRuntime implements PageObserver, UiDriver {
     await this.queueActivityRenew(activity, plan.actionId);
     return outcome;
   }
+  private async retryListingAvatar(
+    before: PageSnapshot,
+    target: SemanticTarget,
+    expected: ActionPlan["expected"],
+    signal: AbortSignal | undefined,
+    allowRetry: boolean,
+  ): Promise<PageSnapshot> {
+    signal?.throwIfAborted();
+    const live = await this.snapshot();
+    const listing = currentRoleListing(live);
+    if (
+      this.stopped ||
+      !listing ||
+      live.url !== before.url ||
+      live.context.pageId !== before.context.pageId ||
+      live.context.pageGeneration !== before.context.pageGeneration ||
+      live.context.browserSessionEpoch !== before.context.browserSessionEpoch ||
+      live.context.stopEpoch !== before.context.stopEpoch ||
+      this.options.stopEpoch() !== before.context.stopEpoch ||
+      listing.page !== before.listing?.page ||
+      listing.order !== before.listing.order ||
+      live.webSearch?.serverAges?.join(",") !== before.webSearch?.serverAges?.join(",")
+    ) {
+      await this.stop("官网列表或访问状态已变化，停止定位角色头像");
+      throw new ListingAvatarChangedError();
+    }
+    const row = currentRoleRow(live, target);
+    const original = currentRoleRow(before, target);
+    if (
+      !row ||
+      !original ||
+      row.ordersn !== original.ordersn ||
+      row.sellingTime !== original.sellingTime
+    )
+      throw Object.assign(new Error("该角色在当前官网列表已变化，已留待补采"), {
+        name: "IncompleteDetailError",
+      });
+    if (!allowRetry)
+      throw Object.assign(new Error("角色头像两次定位均未稳定，已留待补采"), {
+        name: "IncompleteDetailError",
+      });
+    return this.query(target, expected, signal, false);
+  }
+  private async retryDetailTarget(
+    before: PageSnapshot,
+    target: SemanticTarget,
+    expected: ActionPlan["expected"],
+    signal: AbortSignal | undefined,
+    error: DetailTargetChangedError,
+  ): Promise<PageSnapshot> {
+    signal?.throwIfAborted();
+    if (
+      [
+        "native-page-ax-read-failed",
+        "target-rect-changed",
+        "unsupported:target-size-or-horizontal-position",
+      ].includes(error.reason)
+    )
+      await wait(250, undefined, { signal });
+    const live = await this.snapshot();
+    if (
+      this.stopped ||
+      !live.visible ||
+      live.loading ||
+      live.access !== "normal" ||
+      live.authenticated === false ||
+      live.url !== before.url ||
+      live.context.pageId !== before.context.pageId ||
+      live.context.pageGeneration !== before.context.pageGeneration ||
+      live.context.browserSessionEpoch !== before.context.browserSessionEpoch ||
+      live.context.stopEpoch !== before.context.stopEpoch ||
+      this.options.stopEpoch() !== live.context.stopEpoch ||
+      !before.productIdentity ||
+      live.productIdentity?.serverId !== before.productIdentity.serverId ||
+      live.productIdentity.eid !== before.productIdentity.eid ||
+      !before.productRevision ||
+      live.productRevision !== before.productRevision ||
+      !live.detail ||
+      live.detail.tabs[0]?.name !== before.detail?.tabs[0]?.name ||
+      live.controls?.selectedPet !== before.controls?.selectedPet
+    )
+      throw error;
+    return this.query(target, expected, signal, false);
+  }
   async query(
     target: SemanticTarget,
     expected: ActionPlan["expected"],
     signal?: AbortSignal,
+    retryTarget = true,
   ): Promise<PageSnapshot> {
     if (target.kind === "market-level") {
       let value = await this.snapshot();
@@ -1666,12 +2033,26 @@ export class ExtensionNativeRuntime implements PageObserver, UiDriver {
     }
     let before = await this.snapshot();
     if (
+      ["inspect-item", "detail-tab", "detail-subtab", "detail-entry"].includes(target.kind) &&
+      before.url.startsWith("https://xyq.cbg.163.com/web/equip/") &&
+      before.detail?.tabs.some((tab) => tab.tooltips.length)
+    )
+      before = await this.query({ kind: "dismiss-detail-tooltip" }, { kind: "changed" }, signal);
+    if (
+      target.kind === "listing-detail" &&
+      currentRoleListing(before) &&
+      !currentRoleRow(before, target)
+    )
+      throw Object.assign(new Error("该角色已不在官网当前列表，已留待补采"), {
+        name: "IncompleteDetailError",
+      });
+    if (
       target.kind !== "scroll" &&
       target.kind !== "return-to-list" &&
-      target.kind !== "refresh-list" &&
+      (target.kind !== "refresh-list" || before.webSearch !== undefined) &&
       !this.workflowActivity?.suspended
     ) {
-      for (let attempt = 0; attempt < 12; attempt++) {
+      for (let attempt = 0; attempt < 16; attempt++) {
         const inspectionPlan = {
           runId: this.runId,
           queryId: this.queryId,
@@ -1688,33 +2069,93 @@ export class ExtensionNativeRuntime implements PageObserver, UiDriver {
           command: "locate",
           plan: inspectionPlan,
         });
-        if (!inspected.ok)
-          throw new UnsupportedAdapterOperation(textValue(inspected.error, "语义目标定位"));
+        if (!inspected.ok) {
+          const reason = textValue(inspected.error, "语义目标定位");
+          if (reason === "unsupported:target-not-unique" && currentRoleRow(before, target))
+            return this.retryListingAvatar(before, target, expected, signal, retryTarget);
+          if (localDetailReadRejection(target, before, reason)) {
+            // A newly mounted portrait or item can briefly have an empty bounding box.
+            // Re-locate once on the same detail, without reusing any prior coordinates.
+            if (
+              retryTarget &&
+              inspected.posted === false &&
+              reason === "unsupported:target-size-or-horizontal-position" &&
+              (target.kind === "detail-entry" || target.kind === "inspect-item")
+            )
+              return this.retryDetailTarget(
+                before,
+                target,
+                expected,
+                signal,
+                new DetailTargetChangedError(reason),
+              );
+            throw new LocalDetailReadError(`当前详情控件未通过原生读取校验（${reason}）`);
+          }
+          throw new UnsupportedAdapterOperation(reason);
+        }
         const location = inspected.location as { needsScroll: boolean; deltaY: number };
         if (!location.needsScroll) break;
-        if (attempt === 11) throw new UnsupportedAdapterOperation("有界滚动后仍不可见的官网控件");
-        await this.query(
-          { kind: "scroll", deltaY: location.deltaY, toward: target },
-          { kind: "changed" },
-          signal,
-        );
+        if (attempt === 15) throw new UnsupportedAdapterOperation("有界滚动后仍不可见的官网控件");
+        try {
+          await this.query(
+            { kind: "scroll", deltaY: location.deltaY, toward: target },
+            { kind: "changed" },
+            signal,
+          );
+        } catch (error) {
+          if (error instanceof ListingAvatarChangedError && target.kind === "listing-detail") {
+            // Page changes can move the avatar between locate and scroll validation.
+            // Let layout settle, then resolve the row again instead of reusing the scroll delta.
+            if (retryTarget) await wait(250, undefined, { signal });
+            return this.retryListingAvatar(before, target, expected, signal, retryTarget);
+          }
+          throw error;
+        }
         before = await this.snapshot();
       }
     }
-    return this.execute(
-      {
-        runId: this.runId,
-        queryId: this.queryId,
-        actionId: randomUUID(),
-        pageId: before.context.pageId,
-        pageGeneration: before.context.pageGeneration,
-        browserSessionEpoch: this.sessionEpoch,
-        stopEpoch: this.options.stopEpoch(),
-        target,
-        expected,
-      },
-      signal,
-    );
+    const plan = {
+      runId: this.runId,
+      queryId: this.queryId,
+      actionId: randomUUID(),
+      pageId: before.context.pageId,
+      pageGeneration: before.context.pageGeneration,
+      browserSessionEpoch: this.sessionEpoch,
+      stopEpoch: this.options.stopEpoch(),
+      target,
+      expected,
+    };
+    try {
+      return await this.execute(plan, signal, target.kind === "refresh-list" && retryTarget);
+    } catch (error) {
+      if (error instanceof ListingAvatarChangedError && target.kind === "listing-detail")
+        return this.retryListingAvatar(before, target, expected, signal, retryTarget);
+      if (error instanceof RefreshButtonUnverifiedError) {
+        // Let the native accessibility tree catch up with scrolling. No click was posted.
+        await wait(250, undefined, { signal });
+        const live = await this.snapshot();
+        const listing = currentRoleListing(live);
+        if (
+          this.stopped ||
+          !listing ||
+          live.url !== before.url ||
+          live.context.pageId !== before.context.pageId ||
+          live.context.pageGeneration !== before.context.pageGeneration ||
+          live.context.browserSessionEpoch !== before.context.browserSessionEpoch ||
+          live.context.stopEpoch !== before.context.stopEpoch ||
+          this.options.stopEpoch() !== before.context.stopEpoch ||
+          listing.page !== before.listing?.page ||
+          listing.order !== before.listing.order ||
+          live.webSearch?.serverAges?.join(",") !== before.webSearch?.serverAges?.join(",")
+        ) {
+          await this.stop(error.message);
+          throw error;
+        }
+        return this.query(target, expected, signal, false);
+      }
+      if (!(error instanceof DetailTargetChangedError) || !retryTarget) throw error;
+      return this.retryDetailTarget(before, target, expected, signal, error);
+    }
   }
   navigationReceipt(queryId: string, actionId?: string): NativeNavigationReceipt | undefined {
     const rows = actionId
@@ -1836,16 +2277,17 @@ export class ExtensionNativeRuntime implements PageObserver, UiDriver {
     try {
       const native = await this.nativeStatus(),
         permissions = native.permissions as Record<string, unknown> | undefined;
-      if (
-        !native.ok ||
-        !permissions ||
-        permissions.accessibility !== true ||
-        permissions.inputMonitoring !== true ||
-        permissions.inputMonitorActive !== true ||
-        permissions.locked !== false ||
-        permissions.frontmostChrome !== true
-      )
-        throw new Error("原生权限、输入监控、前台或解锁条件未满足");
+      const missing = [
+        permissions?.accessibility !== true && "辅助功能权限",
+        permissions?.inputMonitoring !== true && "输入监控权限",
+        permissions?.inputMonitorActive !== true && "输入监控未运行",
+        permissions?.locked !== false && "macOS 桌面尚未确认解锁",
+        permissions?.frontmostChrome !== true && "Chrome 不在前台",
+      ].filter(Boolean);
+      if (!native.ok || missing.length)
+        throw new Error(
+          missing.length ? `无法开始原生输入：${missing.join("、")}` : "原生宿主状态未确认",
+        );
       recovery.controller.signal.throwIfAborted();
       if (focus) this.assertFocusedPage(focus);
       context.stopEpoch = ticket.stopEpoch;
@@ -2034,8 +2476,17 @@ export class ExtensionNativeRuntime implements PageObserver, UiDriver {
       }
     };
     return {
+      detailFromCurrentList: true,
       prepare: async (order) => {
         let value = await listing();
+        const current = await this.snapshot();
+        if (
+          order === "selling_time DESC" &&
+          value.order !== order &&
+          current.webSearch &&
+          !current.webSearch.sortOrders?.includes("selling_time DESC")
+        )
+          throw new SellingOrderUnavailableError();
         for (let attempt = 0; order && value.order !== order && attempt < 2; attempt++) {
           const next = await this.query(
             { kind: "sort", value: order },
@@ -2051,11 +2502,17 @@ export class ExtensionNativeRuntime implements PageObserver, UiDriver {
       refresh: async (order) => {
         const before = await this.returnToList(signal);
         if (!before.listing) throw new UnsupportedAdapterOperation("列表刷新入口");
-        const fresh = await this.query(
+        let fresh = await this.query(
           { kind: "refresh-list", url: before.url },
           { kind: "page", page: 1 },
           signal,
         );
+        if (fresh.webSearch && fresh.listing && order && fresh.listing.order !== order)
+          fresh = await this.query(
+            { kind: "sort", value: order },
+            { kind: "page", page: 1 },
+            signal,
+          );
         if (!fresh.listing || (order && fresh.listing.order !== order))
           throw new UnsupportedAdapterOperation("刷新后排序核验");
         return fresh.listing;

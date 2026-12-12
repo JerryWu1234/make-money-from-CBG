@@ -2,7 +2,13 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, expect, it, vi } from "vite-plus/test";
 import type { ActionPlan } from "./adapters/contracts";
 import { withNativeWorkflow } from "./adapters/native-workflow";
-import { closeNativeAccess, nativeAccess, nativeBrowserState } from "./native-access";
+import {
+  closeNativeAccess,
+  nativeAccess,
+  nativeAccessOwner,
+  nativeBrowserState,
+  runNativeFullSearch,
+} from "./native-access";
 import { officialGovernor } from "./official-access";
 
 const captured = vi.hoisted(() => ({
@@ -22,6 +28,17 @@ const captured = vi.hoisted(() => ({
     captured.status.stopped = true;
     captured.status.recoveringStopEpoch = undefined;
   }),
+  focusBoundPage: vi.fn(async () => ({ id: "focus-1" })),
+  prepareManualRecovery: vi.fn(async () => ({ ticketId: "ticket-1" })),
+  completeManualRecovery: vi.fn(() => {
+    captured.status.stopped = false;
+  }),
+  abortManualRecovery: vi.fn(async () => {}),
+  query: vi.fn(async (): Promise<any> => ({})),
+  openOrFocusCbgTab: vi.fn(async () => false),
+  finishRun: vi.fn(async () => {
+    captured.status.stopped = true;
+  }),
 }));
 const nativePage = vi.hoisted(() => ({ open: vi.fn(async () => {}) }));
 vi.mock("./native-cbg-page", () => ({ openNativeCbgPage: nativePage.open }));
@@ -35,6 +52,13 @@ vi.mock("./adapters/extension-native", () => ({
     close = async () => {};
     stop = captured.stop;
     status = () => captured.status;
+    focusBoundPage = captured.focusBoundPage;
+    prepareManualRecovery = captured.prepareManualRecovery;
+    completeManualRecovery = captured.completeManualRecovery;
+    abortManualRecovery = captured.abortManualRecovery;
+    query = captured.query;
+    openOrFocusCbgTab = captured.openOrFocusCbgTab;
+    finishRun = captured.finishRun;
   },
 }));
 vi.mock("./crawler/controller", () => ({
@@ -58,6 +82,13 @@ afterEach(async () => {
   captured.database = undefined;
   captured.start.mockClear();
   nativePage.open.mockClear();
+  captured.focusBoundPage.mockClear();
+  captured.prepareManualRecovery.mockClear();
+  captured.completeManualRecovery.mockClear();
+  captured.abortManualRecovery.mockClear();
+  captured.query.mockReset().mockResolvedValue({});
+  captured.openOrFocusCbgTab.mockReset().mockResolvedValue(false);
+  captured.finishRun.mockClear();
   captured.snapshot.mockReset().mockRejectedValue(new Error("not bound"));
 });
 
@@ -179,6 +210,23 @@ it("an explicit native open starts the listener and opens the CBG home page with
   expect(captured.stop).not.toHaveBeenCalled();
   expect(db.prepare("SELECT count(*) AS count FROM access_permits").get()?.count).toBe(0);
 });
+it("reuses an existing CBG tab via extension instead of opening a duplicate browser tab", async () => {
+  const db = new DatabaseSync(":memory:");
+  dbs.push(db);
+  captured.database = db;
+  captured.status.connected = true;
+  captured.openOrFocusCbgTab.mockResolvedValueOnce(true);
+
+  await nativeBrowserState(true);
+
+  expect(captured.openOrFocusCbgTab).toHaveBeenCalledWith(true);
+  expect(nativePage.open).not.toHaveBeenCalled();
+
+  captured.openOrFocusCbgTab.mockResolvedValueOnce(true);
+  await nativeBrowserState(true, { focus: false });
+  expect(captured.openOrFocusCbgTab).toHaveBeenLastCalledWith(false);
+  expect(nativePage.open).not.toHaveBeenCalled();
+});
 it.each([
   { visible: true, listingCommitted: true, workflowStep: "completed" },
   { visible: false, listingCommitted: true, workflowStep: "completed" },
@@ -268,4 +316,147 @@ it("a disconnected native host cannot expose a cached role list as ready", async
     isLoggedIn: false,
     workflowStep: "idle",
   });
+});
+
+it.each([false, true])(
+  "selects the remaining server ages and submits (handoff: %s)",
+  async (handoffToCapture) => {
+    const db = new DatabaseSync(":memory:");
+    dbs.push(db);
+    await nativeAccess(db);
+    captured.status.connected = true;
+    const homeSnapshot = {
+      authenticated: true,
+      access: "normal",
+      loading: false,
+      url: "https://xyq.cbg.163.com/web/",
+      title: "梦幻西游藏宝阁",
+      webSearch: { stage: "home", hasNavButton: true, hasSubmitButton: false, resultCount: 0 },
+    };
+    const formSnapshot = {
+      authenticated: true,
+      access: "normal",
+      loading: false,
+      url: "https://xyq.cbg.163.com/web/advance/search?search_type=overall_search_role&act=recommd_by_role",
+      title: "梦幻西游藏宝阁",
+      webSearch: {
+        stage: "form",
+        hasNavButton: true,
+        hasSubmitButton: true,
+        resultCount: 0,
+        serverAges: ["3"],
+      },
+    };
+    const resultSnapshot = {
+      authenticated: true,
+      access: "normal",
+      loading: false,
+      url: "https://xyq.cbg.163.com/web/advance/search?search_type=overall_search_role&act=recommd_by_role",
+      title: "梦幻西游藏宝阁",
+      webSearch: { stage: "results", hasNavButton: true, hasSubmitButton: true, resultCount: 15 },
+    };
+    captured.snapshot
+      .mockResolvedValueOnce(homeSnapshot)
+      .mockResolvedValueOnce(homeSnapshot)
+      .mockResolvedValueOnce(resultSnapshot);
+    captured.query
+      .mockResolvedValueOnce(formSnapshot)
+      .mockResolvedValueOnce({
+        ...formSnapshot,
+        webSearch: { ...formSnapshot.webSearch, serverAges: ["2", "3"] },
+      })
+      .mockResolvedValueOnce({
+        ...formSnapshot,
+        webSearch: { ...formSnapshot.webSearch, serverAges: ["1", "2", "3"] },
+      })
+      .mockResolvedValueOnce(resultSnapshot);
+
+    const result = await runNativeFullSearch(undefined, { handoffToCapture });
+
+    expect(captured.focusBoundPage).toHaveBeenCalledOnce();
+    expect(captured.prepareManualRecovery).toHaveBeenCalledOnce();
+    expect(captured.completeManualRecovery).toHaveBeenCalledOnce();
+    expect(captured.query).toHaveBeenNthCalledWith(
+      1,
+      { kind: "query", stage: "web-nav" },
+      { kind: "changed" },
+      undefined,
+    );
+    expect(captured.query).toHaveBeenNthCalledWith(
+      2,
+      { kind: "query", stage: "web-server-age", age: "2" },
+      { kind: "changed" },
+      undefined,
+    );
+    expect(captured.query).toHaveBeenNthCalledWith(
+      3,
+      { kind: "query", stage: "web-server-age", age: "1" },
+      { kind: "changed" },
+      undefined,
+    );
+    expect(captured.query).toHaveBeenNthCalledWith(
+      4,
+      { kind: "query", stage: "web-submit" },
+      { kind: "changed" },
+      undefined,
+    );
+    expect(captured.finishRun).toHaveBeenCalledTimes(handoffToCapture ? 0 : 1);
+    expect(result).toMatchObject({ isLoggedIn: true, loginStatus: "logged_in" });
+    expect(result.message).toContain("15 条");
+  },
+);
+
+it("does not submit when the web age controls cannot be identified", async () => {
+  const db = new DatabaseSync(":memory:");
+  dbs.push(db);
+  await nativeAccess(db);
+  captured.snapshot.mockResolvedValue({
+    authenticated: true,
+    access: "normal",
+    webSearch: { stage: "results", hasSubmitButton: true, resultCount: 15 },
+  });
+  await expect(runNativeFullSearch()).rejects.toThrow("三个服龄选项");
+  expect(captured.query).not.toHaveBeenCalled();
+});
+
+it("runNativeFullSearch rejects before focusing if not logged in", async () => {
+  const db = new DatabaseSync(":memory:");
+  dbs.push(db);
+  await nativeAccess(db);
+  captured.status.connected = true;
+  captured.snapshot.mockResolvedValue({
+    authenticated: false,
+    access: "login",
+    loading: false,
+    url: "https://xyq.cbg.163.com/web/",
+  });
+
+  await expect(runNativeFullSearch()).rejects.toThrow("登录后");
+  expect(captured.focusBoundPage).not.toHaveBeenCalled();
+  expect(captured.query).not.toHaveBeenCalled();
+});
+
+it("refreshes an expired owner fence after idle sleep when no crawl lock or risk is active, but blocks when a crawl lock is active", async () => {
+  const db = new DatabaseSync(":memory:");
+  dbs.push(db);
+  await nativeAccess(db);
+  const first = nativeAccessOwner();
+  db.prepare("UPDATE access_owners SET expires_at=? WHERE owner=?").run(
+    Date.now() - 1000,
+    first.owner,
+  );
+  await nativeAccess(db);
+  const refreshed = nativeAccessOwner();
+  expect(refreshed.fence).toBe(first.fence + 1);
+  expect(refreshed.expiresAt).toBeGreaterThan(Date.now());
+
+  db.exec(
+    "CREATE TABLE crawl_lock(id INTEGER PRIMARY KEY,owner TEXT,fence INTEGER,expires_at INTEGER)",
+  );
+  db.prepare("INSERT INTO crawl_lock VALUES(1,'crawl',1,?)").run(Date.now() + 60000);
+  db.prepare("UPDATE access_owners SET expires_at=? WHERE owner=?").run(
+    Date.now() - 1000,
+    refreshed.owner,
+  );
+  await expect(nativeAccess(db)).rejects.toThrow("访问任务租约已失效");
 });

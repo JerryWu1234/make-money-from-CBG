@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   isCrawling: vi.fn(),
   clearCrawl: vi.fn(),
   startCrawl: vi.fn(),
+  stopCrawl: vi.fn(),
   equipmentAnalysisSettings: vi.fn(),
   setEquipmentAnalysis: vi.fn(),
   disableScanSchedule: vi.fn(),
@@ -633,6 +634,23 @@ describe("采集接口与定时计划", () => {
     mocks.startCrawl.mockResolvedValueOnce({ status: { running: true }, started: true });
     await apiMiddleware(request("/api/crawl/start"), response(), vi.fn());
     expect(mocks.disableScanSchedule).toHaveBeenCalledTimes(1);
+  });
+  it("连续目标停止请求必须交给正在运行的采集批次核验", async () => {
+    const { apiMiddleware } = await import("./api");
+    const expectedLease = { owner: "capture-run", fence: 1 };
+    mocks.stopCrawl.mockImplementationOnce(() => {
+      throw new Error("目标采集批次已变化");
+    });
+    const stale = response();
+    await apiMiddleware(request("/api/crawl/stop", { expectedLease }), stale, vi.fn());
+    expect(stale.statusCode).toBe(500);
+    expect(mocks.stopCrawl).toHaveBeenCalledExactlyOnceWith("manual", expectedLease);
+    expect(mocks.disableScanSchedule).not.toHaveBeenCalled();
+    const restarted = response();
+    mocks.stopCrawl.mockReturnValueOnce({ running: false });
+    await apiMiddleware(request("/api/crawl/stop", { expectedLease }), restarted, vi.fn());
+    expect(restarted.statusCode).toBe(200);
+    expect(mocks.disableScanSchedule).toHaveBeenCalledOnce();
   });
   it.each(["/api/crawl/start", "/api/crawl/backfill"])("%s 传入配置的并发数", async (pathname) => {
     const { apiMiddleware } = await import("./api");

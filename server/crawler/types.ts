@@ -85,6 +85,7 @@ export interface ListingPage {
 }
 export interface CrawlSource {
   maxConcurrency?: number;
+  detailFromCurrentList?: true;
   prepare: (order?: string) => Promise<ListingPage>;
   refresh?: (order?: string) => Promise<ListingPage>;
   page: (number: number, refresh?: boolean) => Promise<ListingPage>;
@@ -215,6 +216,11 @@ export interface RoleDetail {
   };
 
   formatVersion?: number;
+  nativeTabCapture?: {
+    pageId: string;
+    pageGeneration: number;
+    attempts: Array<{ name: string; actionId: string | null; read: boolean; issue?: string }>;
+  };
   captureVersion?: number;
   url: string;
   collectedAt: string;

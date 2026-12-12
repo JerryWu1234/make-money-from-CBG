@@ -20,7 +20,7 @@
 #endif
 
 static const int64_t marker = 0x43424741;
-static _Atomic bool stopped = false, preempted = false, tapReady = false, ownsInput = false;
+static _Atomic bool stopped = false, preempted = false, tapReady = false, ownsInput = false, executingCommand = false;
 _Static_assert(ATOMIC_LLONG_LOCK_FREE == 2 && ATOMIC_INT_LOCK_FREE == 2 && ATOMIC_BOOL_LOCK_FREE == 2,
   "event tap diagnostics require lock-free atomics");
 static mach_timebase_info_data_t inputTimebase;
@@ -28,6 +28,10 @@ static _Atomic uint64_t inputGrantAtNs = 0, inputGrantEpoch = 0;
 static _Atomic uint64_t grantPointerXBits = 0, grantPointerYBits = 0;
 static _Atomic bool grantPointerAvailable = false;
 static _Atomic unsigned preemptionRecordState = 0, firstPreemptionType = 0;
+// The process-wide record remains immutable for diagnostic runs. For later
+// activities retain just the first event type and time, without key or pointer data.
+static _Atomic uint64_t interruptedEpoch = 0, interruptedTimeNs = 0;
+static _Atomic unsigned interruptedType = 0;
 static _Atomic uint64_t firstEventAtNs = 0, firstCallbackAtNs = 0, firstGrantAtNs = 0, firstGrantEpoch = 0;
 static _Atomic int64_t firstSourcePid = 0, firstUserData = 0;
 static _Atomic int64_t firstSourceStateID = 0, firstMouseDeltaX = 0, firstMouseDeltaY = 0;
@@ -81,6 +85,21 @@ static NSDictionary *inputPreemptionDiagnostic(void) {
     value[@"mouse"] = mouse;
   }
   return value;
+}
+static NSDictionary *activityPreemptionDiagnostic(NSDictionary *lease) {
+  uint64_t epoch = [lease[@"authorizationEpoch"] unsignedLongLongValue];
+  if (!epoch) return @{};
+  if (atomic_load_explicit(&preemptionRecordState, memory_order_acquire) == 2 &&
+      atomic_load(&firstGrantEpoch) == epoch)
+    return inputPreemptionDiagnostic();
+  if (atomic_load(&interruptedEpoch) != epoch) return @{};
+  unsigned type = atomic_load(&interruptedType);
+  uint64_t timeNs = atomic_load(&interruptedTimeNs);
+  if (atomic_load(&interruptedEpoch) != epoch) return @{};
+  return @{@"diagnosticSchema": @3, @"recordScope": @"first-preemption-in-activity",
+           @"helperPid": @(getpid()), @"eventType": @(type),
+           @"eventTimestampNs": [NSString stringWithFormat:@"%llu", (unsigned long long)timeNs],
+           @"tapDisabled": @(type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput)};
 }
 static bool postedAny = false;
 static double proofDeadline = 0;
@@ -297,7 +316,7 @@ static void invalidateActivityFor(NSDictionary *expected, NSString *reason, bool
     @"authorizationEpoch": invalidated[@"authorizationEpoch"], @"stopEpoch": invalidated[@"stopEpoch"],
     @"browserSessionEpoch": invalidated[@"browserSessionEpoch"], @"hostGeneration": invalidated[@"hostGeneration"],
     @"hostInstanceEpoch": invalidated[@"hostInstanceEpoch"], @"reason": reason,
-    @"inputPreemption": inputPreemptionDiagnostic()});
+    @"inputPreemption": activityPreemptionDiagnostic(invalidated)});
 }
 static void invalidateActivity(NSString *reason, bool notify) { invalidateActivityFor(nil, reason, notify); }
 static NSDictionary *activityStatus(void) {
@@ -381,7 +400,7 @@ static NSString *activityCommand(NSDictionary *request) {
   pthread_mutex_unlock(&activityLock);
   return error;
 }
-static NSString *post(CGEventRef event) {
+static NSString *postEvent(CGEventRef event, bool marksPosted) {
   NSString *error = check();
   if (!error) { pthread_mutex_lock(&activityLock); error = !activeActivity || !ownsInput || !timely(monotonicMs(), activityDeadline, progressDeadline) ? @"native-workflow-activity-expired" : nil; pthread_mutex_unlock(&activityLock); }
   if (!error && proofDeadline > 0 &&
@@ -392,10 +411,13 @@ static NSString *post(CGEventRef event) {
   if (!error) {
     CGEventSetIntegerValueField(event, kCGEventSourceUserData, marker);
     CGEventPost(kCGHIDEventTap, event);
-    postedAny = true;
+    if (marksPosted) postedAny = true;
   }
   CFRelease(event);
   return error;
+}
+static NSString *post(CGEventRef event) {
+  return postEvent(event, true);
 }
 static void releaseButton(CGPoint point) {
   CGEventRef event = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseUp, point,
@@ -533,10 +555,670 @@ static bool scanPageAX(id element, int depth, int *budget, NSString *url,
       if ([urlString isEqual:url]) [areas addObject:child];
       if (areas.count > 1) { *error = @"native-page-url-unverified"; return false; }
     }
-    if (!scanPageAX(child, depth + 1, budget, url, read, guard, clock, deadline,
-        nodes, areas, error)) return false;
+    if (![role isEqual:@"AXWebArea"] &&
+        !scanPageAX(child, depth + 1, budget, url, read, guard, clock, deadline,
+            nodes, areas, error)) return false;
   }
   return true;
+}
+static bool legacyDetailLinkMatches(AXUIElementRef el, NSString *serverId,
+                                    NSString *eid) {
+  NSString *urlStr = str(el, CFSTR("AXURL"));
+  if (!urlStr.length) return false;
+  NSURLComponents *u = [NSURLComponents componentsWithString:urlStr];
+  if (![u.scheme isEqual:@"https"] || ![u.host isEqual:@"xyq.cbg.163.com"] ||
+      ![u.path isEqual:@"/equip"])
+    return false;
+  NSString *server = nil, *linkEid = nil;
+  for (NSURLQueryItem *q in u.queryItems) {
+    if ([q.name isEqual:@"s"]) server = q.value;
+    if ([q.name isEqual:@"eid"]) linkEid = q.value;
+  }
+  return [server isEqual:serverId] && [linkEid isEqual:eid];
+}
+static id findParentWithRole(AXUIElementRef el, NSString *targetRole, int maxHops) {
+  id cur = (__bridge id)el;
+  for (int i = 0; i < maxHops && cur; i++) {
+    AXUIElementRef ref = (__bridge AXUIElementRef)cur;
+    if ([str(ref, kAXRoleAttribute) isEqual:targetRole]) return cur;
+    cur = attr(ref, kAXParentAttribute);
+  }
+  return nil;
+}
+// Collect visible AX text across hit and its descendants/parent for wrapper elements (e.g. <li>).
+static NSString *appendNodeText(AXUIElementRef el, NSString *base,
+                                bool includeSelfValue, bool includeParent,
+                                bool includeChildren) {
+  NSMutableString *out = [base ?: @"" mutableCopy];
+  if (includeSelfValue)
+    [out appendFormat:@" %@", str(el, kAXValueAttribute)];
+  if (includeParent) {
+    id parent = attr(el, kAXParentAttribute);
+    if (parent) {
+      [out appendFormat:@" %@ %@",
+                        str((__bridge AXUIElementRef)parent, kAXTitleAttribute),
+                        str((__bridge AXUIElementRef)parent,
+                            kAXDescriptionAttribute)];
+    }
+  }
+  if (includeChildren) {
+    for (id child in tree(el, 0)) {
+      AXUIElementRef element = (__bridge AXUIElementRef)child;
+      [out appendFormat:@" %@ %@ %@", str(element, kAXTitleAttribute),
+                        str(element, kAXDescriptionAttribute),
+                        str(element, kAXValueAttribute)];
+    }
+  }
+  return out;
+}
+static NSString *collapseAXWhitespace(NSString *value) {
+  if (![value isKindOfClass:NSString.class] || !value.length) return @"";
+  NSCharacterSet *ws = NSCharacterSet.whitespaceAndNewlineCharacterSet;
+  NSMutableArray *parts = [NSMutableArray array];
+  for (NSString *part in [value componentsSeparatedByCharactersInSet:ws]) {
+    if (part.length) [parts addObject:part];
+  }
+  return [parts componentsJoinedByString:@" "];
+}
+static bool webSearchButtonMatches(NSString *label, NSString *nativeLabel,
+                                   CGRect target, CGRect button) {
+  return [label isKindOfClass:NSString.class] &&
+         [@[@"全服搜索", @"搜索", @"查询"] containsObject:label] &&
+         [collapseAXWhitespace(nativeLabel) isEqual:label] &&
+         !CGRectIsEmpty(button) &&
+         CGRectContainsRect(CGRectInset(target, -2, -2), button) &&
+         CGRectContainsRect(CGRectInset(button, -2, -2), target);
+}
+static NSDictionary *lastTargetDiagnostic = nil;
+static bool detailTabNodeMatches(AXUIElementRef element, NSString *name,
+                                 CGRect target) {
+  NSValue *frame = bounds(element);
+  if (!frame) return false;
+  CGRect rect = NSRectToCGRect(frame.rectValue);
+  if (CGRectIsEmpty(rect) || !CGRectContainsRect(CGRectInset(target, -4, -4), rect))
+    return false;
+  return [collapseAXWhitespace(str(element, kAXTitleAttribute)) isEqual:name] ||
+         [collapseAXWhitespace(str(element, kAXDescriptionAttribute)) isEqual:name] ||
+         [collapseAXWhitespace(str(element, kAXValueAttribute)) isEqual:name];
+}
+static bool uniqueControlInWebArea(AXUIElementRef hit, id area, NSString *role,
+                                  bool (^matchesControl)(AXUIElementRef), double deadline) {
+  id hitArea = findParentWithRole(hit, @"AXWebArea", 14);
+  if (!hitArea || ![hitArea isEqual:area]) return false;
+  NSMutableArray *pending = [NSMutableArray arrayWithObject:area];
+  NSUInteger matches = 0;
+  while (pending.count) {
+    if (monotonicMs() >= deadline || check()) return false;
+    id current = pending.lastObject;
+    [pending removeLastObject];
+    AXUIElementRef node = (__bridge AXUIElementRef)current;
+    if ([str(node, kAXRoleAttribute) isEqual:role]) {
+      if (matchesControl(node) && ++matches > 1) return false;
+      continue;
+    }
+    NSArray *children = attr(node, kAXChildrenAttribute);
+    if (![children isKindOfClass:NSArray.class]) continue;
+    if (children.count + pending.count > 1800) return false;
+    [pending addObjectsFromArray:children];
+  }
+  return matches == 1;
+}
+static bool detailTabInWebArea(AXUIElementRef group, id area, NSString *name,
+                               CGRect target, double deadline) {
+  return uniqueControlInWebArea(group, area, @"AXStaticText", ^bool(AXUIElementRef node) {
+    return detailTabNodeMatches(node, name, target);
+  }, deadline);
+}
+static bool webSearchButtonAtHit(AXUIElementRef hit, id area, NSString *label,
+                                 CGRect target) {
+  // Chrome can expose the click's nested text as the hit instead of the button.
+  id button = findParentWithRole(hit, @"AXButton", 3);
+  AXUIElementRef element = (__bridge AXUIElementRef)button;
+  bool sameArea = button && [findParentWithRole(element, @"AXWebArea", 14) isEqual:area];
+  NSValue *value = sameArea ? bounds(element) : nil;
+  NSString *title = sameArea ? str(element, kAXTitleAttribute) : @"";
+  CGRect frame = value ? NSRectToCGRect(value.rectValue) : CGRectZero;
+  if (value && webSearchButtonMatches(label, title, target, frame)) return true;
+  // During an in-page scroll Chromium can temporarily give hit ownership to its
+  // web area. A unique button in that same area must still prove the original box.
+  if ([(__bridge id)hit isEqual:area] &&
+      uniqueControlInWebArea(hit, area, @"AXButton", ^bool(AXUIElementRef candidate) {
+        NSString *name = str(candidate, kAXTitleAttribute);
+        if (![collapseAXWhitespace(name) isEqual:label]) return false;
+        NSValue *box = bounds(candidate);
+        return box && webSearchButtonMatches(label, name, target, NSRectToCGRect(box.rectValue));
+      }, monotonicMs() + MIN(275., proofDeadline - NSDate.date.timeIntervalSince1970 * 1000)))
+    return true;
+  lastTargetDiagnostic = @{
+    @"phase" : @"web-refresh-control-unverified",
+    @"hitRole" : str(hit, kAXRoleAttribute),
+    @"buttonInExpectedWebArea" : @(sameArea),
+    @"labelMatches" : @([collapseAXWhitespace(title) isEqual:label]),
+    @"target" : @[@(target.origin.x), @(target.origin.y), @(target.size.width), @(target.size.height)],
+    @"nativeButton" : @[@(frame.origin.x), @(frame.origin.y), @(frame.size.width), @(frame.size.height)],
+  };
+  return false;
+}
+static bool canRecheckWebRefresh(NSString *kind, NSString *error, bool posted) {
+  return !posted && [kind isEqual:@"refresh-list"] &&
+         [error isEqual:@"native-query-semantic-mismatch"];
+}
+static bool scrollBoundsMatchExpected(NSValue *candidate, CGRect expected,
+                                      CGRect content, double delta) {
+  if (!candidate) return false;
+  CGRect cand = NSRectToCGRect(candidate.rectValue);
+  if (CGRectIntersectsRect(cand, expected)) return true;
+  if (cand.size.width <= 0 || expected.size.width <= 0) return false;
+  bool horizontalOverlap =
+      CGRectGetMaxX(cand) > CGRectGetMinX(expected) - 2 &&
+      CGRectGetMinX(cand) < CGRectGetMaxX(expected) + 2 &&
+      fabs(cand.size.width - expected.size.width) <=
+          MAX(12.0, expected.size.width * 0.25);
+  if (!horizontalOverlap) return false;
+  // Chromium macOS AX clamps off-screen elements to the content edge (h <= 2)
+  // while keeping accurate horizontal x/width geometry and AX label/role.
+  if (delta > 0 && CGRectGetMaxY(expected) > CGRectGetMaxY(content) &&
+      cand.size.height <= 2 &&
+      fabs(CGRectGetMaxY(cand) - CGRectGetMaxY(content)) <= 4)
+    return true;
+  if (delta < 0 && CGRectGetMinY(expected) < CGRectGetMinY(content) &&
+      cand.size.height <= 2 &&
+      fabs(CGRectGetMinY(cand) - CGRectGetMinY(content)) <= 4)
+    return true;
+  return false;
+}
+static bool webRowThumbMatches(AXUIElementRef el, NSArray *hints, CGRect rowExpected,
+                               CGRect content, bool forScroll, double delta) {
+  if (![hints isKindOfClass:NSArray.class] || hints.count < 2 || CGRectIsEmpty(rowExpected))
+    return false;
+  AXUIElementRef row =
+      [str(el, kAXRoleAttribute) isEqual:@"AXRow"]
+          ? el
+          : (__bridge AXUIElementRef)findParentWithRole(el, @"AXRow", 14);
+  if (!row) return false;
+  NSValue *rowBounds = bounds(row);
+  if (forScroll) {
+    if (!scrollBoundsMatchExpected(rowBounds, rowExpected, content, delta))
+      return false;
+  } else {
+    CGRect rb = rowBounds ? NSRectToCGRect(rowBounds.rectValue) : CGRectNull;
+    if (CGRectIsNull(rb) || CGRectIsEmpty(rb)) {
+      // Chromium sometimes exposes the data cells' frames on a virtual AX row
+      // without a frame of its own.
+      NSArray *children = attr(row, kAXChildrenAttribute);
+      if (![children isKindOfClass:NSArray.class] || children.count > 50) return false;
+      for (id child in children) {
+        AXUIElementRef ref = (__bridge AXUIElementRef)child;
+        if (![str(ref, kAXRoleAttribute) isEqual:@"AXCell"]) continue;
+        NSValue *cell = bounds(ref);
+        if (cell) rb = CGRectUnion(rb, NSRectToCGRect(cell.rectValue));
+      }
+    }
+    if (!CGRectIntersectsRect(rb, rowExpected) ||
+        fabs(rb.origin.y - rowExpected.origin.y) > 16 ||
+        fabs(rb.size.height - rowExpected.size.height) > 16) {
+      lastTargetDiagnostic = @{
+        @"phase" : @"avatar-row-geometry",
+        @"hitRole" : str(el, kAXRoleAttribute),
+        @"rowHeight" : @(CGRectIsNull(rb) ? 0 : rb.size.height),
+        @"expectedHeight" : @(rowExpected.size.height),
+        @"verticalOffset" : @(CGRectIsNull(rb) ? 0 : rb.origin.y - rowExpected.origin.y),
+      };
+      return false;
+    }
+  }
+  NSString *rowText =
+      collapseAXWhitespace(appendNodeText(row, @"", false, false, true));
+  NSUInteger checked = 0;
+  for (id item in hints) {
+    if (![item isKindOfClass:NSString.class]) continue;
+    NSString *hint = collapseAXWhitespace((NSString *)item);
+    if (!hint.length) continue;
+    if ([rowText rangeOfString:hint].location == NSNotFound) {
+      if (!forScroll)
+        lastTargetDiagnostic = @{
+          @"phase" : @"avatar-row-text",
+          @"hitRole" : str(el, kAXRoleAttribute),
+          @"matchedHints" : @(checked),
+          @"hintCount" : @(hints.count),
+        };
+      return false;
+    }
+    checked++;
+  }
+  return checked >= 2;
+}
+static bool webAvatarAtPoint(id area, CGPoint point, CGRect avatarExpected,
+                             CGRect rowExpected, CGRect content, NSArray *hints,
+                             double deadline) {
+  NSMutableArray *pending = [NSMutableArray arrayWithObject:area];
+  NSUInteger imageMatches = 0, cellMatches = 0;
+  for (int visited = 0; pending.count > 0; visited++) {
+    if (visited >= 900 || monotonicMs() >= deadline || check()) return false;
+    id retained = pending.lastObject;
+    [pending removeLastObject];
+    AXUIElementRef node = (__bridge AXUIElementRef)retained;
+    double remaining = deadline - monotonicMs();
+    if (remaining <= 0 ||
+        AXUIElementSetMessagingTimeout(node, (float)(remaining / 1000)) != kAXErrorSuccess)
+      return false;
+    NSValue *frame = bounds(node);
+    CGRect box = frame ? NSRectToCGRect(frame.rectValue) : CGRectNull;
+    if (frame && !CGRectIsEmpty(box) &&
+        !CGRectIntersectsRect(box, CGRectInset(rowExpected, -4, -4)))
+      continue;
+    NSString *role = str(node, kAXRoleAttribute);
+    if ([role isEqual:@"AXImage"] && frame &&
+        CGRectContainsPoint(box, point) &&
+        CGRectContainsRect(CGRectInset(avatarExpected, -4, -4), box) &&
+        webRowThumbMatches(node, hints, rowExpected, content, false, 0)) {
+      if (++imageMatches > 1) return false;
+    }
+    NSArray *children = attr(node, kAXChildrenAttribute);
+    if (![children isKindOfClass:NSArray.class]) continue;
+    if ([role isEqual:@"AXRow"]) {
+      // Virtualized Chromium tables may expose the thumbnail cell but omit its
+      // image from macOS accessibility. Verify the row and its first data cell.
+      for (id child in children) {
+        AXUIElementRef cell = (__bridge AXUIElementRef)child;
+        if (![str(cell, kAXRoleAttribute) isEqual:@"AXCell"]) continue;
+        NSValue *cellBounds = bounds(cell);
+        CGRect cb = cellBounds ? NSRectToCGRect(cellBounds.rectValue) : CGRectNull;
+        if (CGRectContainsPoint(cb, point) &&
+            CGRectContainsRect(CGRectInset(cb, -4, -4), avatarExpected) &&
+            webRowThumbMatches(node, hints, rowExpected, content, false, 0))
+          cellMatches++;
+        break;
+      }
+    }
+    if (children.count > 350 || pending.count + children.count > 900) return false;
+    [pending addObjectsFromArray:children];
+  }
+  return (imageMatches == 1 || cellMatches == 1) && monotonicMs() < deadline;
+}
+static bool sameFrameEdges(CGRect a, CGRect b, double tolerance) {
+  return fabs(CGRectGetMinX(a) - CGRectGetMinX(b)) <= tolerance &&
+         fabs(CGRectGetMaxX(a) - CGRectGetMaxX(b)) <= tolerance &&
+         fabs(CGRectGetMinY(a) - CGRectGetMinY(b)) <= tolerance &&
+         fabs(CGRectGetMaxY(a) - CGRectGetMaxY(b)) <= tolerance;
+}
+static NSString *entryPortraitSource(id proof, NSDictionary *target) {
+  if (![target[@"kind"] isEqual:@"detail-entry"] ||
+      ![proof isKindOfClass:NSDictionary.class]) return nil;
+  NSString *prefix = [target[@"section"] isEqual:@"pet"] ? @"pets/small"
+                     : [target[@"section"] isEqual:@"mount"] ? @"riders" : nil;
+  if (!prefix) return nil;
+  NSString *pattern = [NSString stringWithFormat:
+      @"^https://cbg-xyq\\.res\\.netease\\.com/images/%@/[0-9]+\\.gif$", prefix];
+  NSString *source = proof[@"src"];
+  if (![source isKindOfClass:NSString.class] ||
+      [source rangeOfString:pattern
+                   options:NSRegularExpressionSearch].location == NSNotFound ||
+      ![proof[@"index"] isKindOfClass:NSNumber.class] ||
+      ![proof[@"index"] isEqual:target[@"index"]]) return nil;
+  return source;
+}
+static NSString *equipmentIconSource(id proof, NSDictionary *target) {
+  if (![target[@"kind"] isEqual:@"inspect-item"] || ![proof isKindOfClass:NSDictionary.class])
+    return nil;
+  NSString *modelId = target[@"modelId"], *source = proof[@"src"];
+  if (![modelId isKindOfClass:NSString.class] ||
+      [modelId rangeOfString:@"^[0-9]+$" options:NSRegularExpressionSearch].location == NSNotFound ||
+      ![proof[@"modelId"] isEqual:modelId] || ![proof[@"name"] isEqual:target[@"name"]] ||
+      ![source isKindOfClass:NSString.class])
+    return nil;
+  NSString *equip = [NSString stringWithFormat:@"https://cbg-xyq.res.netease.com/images/equip/small/%@.gif", modelId];
+  NSString *artifact = [NSString stringWithFormat:@"https://cbg-xyq.res.netease.com/images/fabao_new2/%@.png", modelId];
+  return [source isEqual:equip] || [source isEqual:artifact] ? source : nil;
+}
+static bool officialDetailImage(AXUIElementRef element, NSString *source) {
+  if (![str(element, kAXRoleAttribute) isEqual:@"AXImage"]) return false;
+  NSString *visibleSource = str(element, CFSTR("AXURL"));
+  return !visibleSource.length || [visibleSource isEqual:source];
+}
+static NSString *officialDetailImageContainer(NSDictionary *target) {
+  if ([target[@"kind"] isEqual:@"detail-entry"] && [target[@"section"] isEqual:@"child"])
+    return @"RoleChilds";
+  if ([target[@"kind"] isEqual:@"inspect-item"] && [target[@"location"] isEqual:@"jinjie_skill_grid"])
+    return @"jinjie_skill_grid";
+  if ([target[@"kind"] isEqual:@"inspect-item"] && [target[@"location"] isEqual:@"RolePetShipin"] &&
+      [target[@"modelId"] isKindOfClass:NSString.class] &&
+      [target[@"modelId"] rangeOfString:@"^[0-9]+$" options:NSRegularExpressionSearch].location != NSNotFound)
+    return @"RolePetShipin";
+  return nil;
+}
+static NSValue *officialDetailImageFrameInContainer(AXUIElementRef element, NSString *container) {
+  if (!container || ![str(element, kAXRoleAttribute) isEqual:@"AXImage"]) return nil;
+  id parent = attr(element, kAXParentAttribute);
+  for (int depth = 0; parent && depth < 8; depth++) {
+    AXUIElementRef node = (__bridge AXUIElementRef)parent;
+    if ([str(node, CFSTR("AXDOMIdentifier")) isEqual:container])
+      return bounds(element);
+    parent = attr(node, kAXParentAttribute);
+  }
+  return nil;
+}
+static bool officialDetailImageMatches(AXUIElementRef element, NSDictionary *target,
+                               CGRect expected, CGRect content, NSString *source) {
+  NSString *container = officialDetailImageContainer(target);
+  NSValue *frame = source
+      ? (officialDetailImage(element, source) ? bounds(element) : nil)
+      : officialDetailImageFrameInContainer(element, container);
+  CGRect visible = frame ? CGRectIntersection(NSRectToCGRect(frame.rectValue), content)
+                         : CGRectNull;
+  if (CGRectIsEmpty(visible)) return false;
+  if (([container isEqual:@"jinjie_skill_grid"] || [container isEqual:@"RolePetShipin"]) &&
+      expected.size.width <= 8 && expected.size.height <= 8)
+    return CGRectContainsRect(visible, expected);
+  return sameFrameEdges(visible, expected, 4);
+}
+static bool officialDetailImageInGroup(AXUIElementRef hit, id area, id window,
+                               NSDictionary *target, CGRect expected, CGRect content,
+                               NSString *source, double deadline) {
+  id web = findParentWithRole(hit, @"AXWebArea", 12);
+  id hitWindow = findParentWithRole(hit, @"AXWindow", 18);
+  if ((!web || !CFEqual((__bridge CFTypeRef)web, (__bridge CFTypeRef)area)) &&
+      (!hitWindow || !CFEqual((__bridge CFTypeRef)hitWindow, (__bridge CFTypeRef)window)))
+    return false;
+  NSMutableArray *pending = [NSMutableArray arrayWithObject:area];
+  NSInteger matches = 0;
+  for (NSUInteger index = 0; index < pending.count; index++) {
+    if (monotonicMs() >= deadline) return false;
+    AXUIElementRef node = (__bridge AXUIElementRef)pending[index];
+    if (officialDetailImageMatches(node, target, expected, content, source)) {
+      if (++matches > 1) return false;
+      continue;
+    }
+    NSArray *children = attr(node, kAXChildrenAttribute);
+    if ([children isKindOfClass:NSArray.class]) {
+      if (children.count + pending.count > 2400) return false;
+      [pending addObjectsFromArray:children];
+    }
+  }
+  return matches == 1;
+}
+static bool scrollNodeMatches(AXUIElementRef el, NSDictionary *toward,
+                            NSDictionary *observed, CGRect expected,
+                            CGRect rowExpected, CGRect content, double delta,
+                            bool modernDetail) {
+  NSString *targetKind = toward[@"kind"];
+  NSCharacterSet *ws = NSCharacterSet.whitespaceAndNewlineCharacterSet;
+  bool semantic = false;
+  if ([targetKind isEqual:@"listing-detail"]) {
+    semantic = legacyDetailLinkMatches(el, toward[@"serverId"], toward[@"eid"]);
+    if (semantic) {
+      if (scrollBoundsMatchExpected(bounds(el), expected, content, delta))
+        return true;
+      id row = findParentWithRole(el, @"AXRow", 6);
+      NSValue *rowBounds = row ? bounds((__bridge AXUIElementRef)row) : nil;
+      return scrollBoundsMatchExpected(rowBounds, expected, content, delta);
+    }
+    if ([observed[@"hasThumb"] boolValue] &&
+        [str(el, kAXRoleAttribute) isEqual:@"AXRow"])
+      return webRowThumbMatches(el, observed[@"rowHints"],
+                                rowExpected, content, true, delta);
+    return false;
+  } else if ([@[
+               @"detail-tab", @"detail-subtab", @"detail-entry", @"inspect-item"
+             ] containsObject:targetKind]) {
+    NSString *targetName = toward[@"name"];
+    semantic = [str(el, kAXTitleAttribute) isEqual:targetName] ||
+               [str(el, kAXDescriptionAttribute) isEqual:targetName] ||
+               [str(el, kAXValueAttribute) isEqual:targetName];
+    if (semantic && [targetKind isEqual:@"detail-tab"] &&
+        [str(el, kAXRoleAttribute) isEqual:@"AXStaticText"]) {
+      NSValue *frame = bounds(el);
+      CGRect label = frame ? NSRectToCGRect(frame.rectValue) : CGRectNull;
+      // Off-screen tab text can be narrower than the clickable LI and
+      // clipped to the visible content edge.
+      bool horizontal = frame && CGRectGetWidth(label) > 0 &&
+                        CGRectGetMinX(label) >= CGRectGetMinX(expected) - 4 &&
+                        CGRectGetMaxX(label) <= CGRectGetMaxX(expected) + 4;
+      if (horizontal && CGRectGetHeight(label) <= 2 &&
+          ((delta < 0 && CGRectGetMinY(expected) < CGRectGetMinY(content) &&
+            fabs(CGRectGetMinY(label) - CGRectGetMinY(content)) <= 4) ||
+           (delta > 0 && CGRectGetMaxY(expected) > CGRectGetMaxY(content) &&
+            fabs(CGRectGetMaxY(label) - CGRectGetMaxY(content)) <= 4)))
+        return true;
+    }
+    if (!semantic) {
+      NSValue *scopedImageFrame = modernDetail
+          ? officialDetailImageFrameInContainer(el, officialDetailImageContainer(toward)) : nil;
+      if (scopedImageFrame) {
+        CGRect frame = NSRectToCGRect(scopedImageFrame.rectValue);
+        return fabs(CGRectGetMinX(frame) - CGRectGetMinX(expected)) <= 4 &&
+               fabs(CGRectGetWidth(frame) - CGRectGetWidth(expected)) <= 4 &&
+               scrollBoundsMatchExpected(scopedImageFrame, expected, content, delta);
+      }
+      NSString *source = entryPortraitSource(observed[@"entryPortrait"], toward) ?:
+                         equipmentIconSource(observed[@"equipmentIcon"], toward);
+      if (source && officialDetailImage(el, source)) {
+        NSValue *frame = bounds(el);
+        if (frame) {
+          CGRect clipped = NSRectToCGRect(frame.rectValue);
+          return fabs(CGRectGetMinX(clipped) - CGRectGetMinX(expected)) <= 4 &&
+                 fabs(CGRectGetWidth(clipped) - CGRectGetWidth(expected)) <= 4 &&
+                 scrollBoundsMatchExpected(frame, expected, content, delta);
+        }
+      }
+    }
+  } else if ([@[ @"market-field", @"query-field" ] containsObject:targetKind])
+    semantic = [str(el, CFSTR("AXDOMIdentifier")) isEqual:toward[@"field"]];
+  else if ([targetKind isEqual:@"next-page"])
+    semantic = [[str(el, kAXTitleAttribute) stringByTrimmingCharactersInSet:ws]
+                   isEqual:@"下一页"] ||
+               [[str(el, kAXDescriptionAttribute)
+                   stringByTrimmingCharactersInSet:ws] isEqual:@"下一页"] ||
+               [[str(el, kAXValueAttribute) stringByTrimmingCharactersInSet:ws]
+                   isEqual:@"下一页"];
+  else if ([@[ @"jump-page", @"market-page" ] containsObject:targetKind]) {
+    NSString *pageText = [toward[@"page"] stringValue];
+    semantic = [[str(el, kAXTitleAttribute) stringByTrimmingCharactersInSet:ws]
+                   isEqual:pageText] ||
+               [[str(el, kAXDescriptionAttribute)
+                   stringByTrimmingCharactersInSet:ws] isEqual:pageText] ||
+               [[str(el, kAXValueAttribute) stringByTrimmingCharactersInSet:ws]
+                   isEqual:pageText];
+  } else if ([targetKind isEqual:@"market-reset"])
+    semantic = [str(el, CFSTR("AXDOMIdentifier")) isEqual:@"reset_all"];
+  else if ([targetKind isEqual:@"market-reset-server"])
+    semantic =
+        [str(el, CFSTR("AXDOMIdentifier")) isEqual:@"btn_reset_user_server"];
+  else if ([targetKind isEqual:@"market-submit"]) {
+    NSString *identifier = str(el, CFSTR("AXDOMIdentifier"));
+    semantic = [identifier isEqual:observed[@"controlId"]] &&
+               [identifier hasPrefix:@"btn_"];
+  } else {
+    NSString *expectedLabel = collapseAXWhitespace(observed[@"label"]);
+    if (expectedLabel.length > 0) {
+      NSString *t = collapseAXWhitespace(str(el, kAXTitleAttribute));
+      if ([t isEqual:expectedLabel]) {
+        semantic = true;
+      } else {
+        NSString *d = collapseAXWhitespace(str(el, kAXDescriptionAttribute));
+        if ([d isEqual:expectedLabel]) {
+          semantic = true;
+        } else {
+          NSString *v = collapseAXWhitespace(str(el, kAXValueAttribute));
+          semantic = [v isEqual:expectedLabel];
+        }
+      }
+    }
+  }
+  return scrollBoundsMatchExpected(semantic ? bounds(el) : nil, expected,
+                                   content, delta);
+}
+static NSDictionary *lastScrollDiagnostic = nil;
+static NSDictionary *scrollAnchorRecovery = nil;
+static bool verifiedChromeScrollPoint(CGPoint point, pid_t pid, id area) {
+  AXUIElementRef hit = NULL, system = AXUIElementCreateSystemWide();
+  AXError result = AXUIElementCopyElementAtPosition(system, point.x, point.y, &hit);
+  CFRelease(system);
+  if (!hit) return false;
+  pid_t owner = 0;
+  AXUIElementGetPid(hit, &owner);
+  id web = owner == pid ? findParentWithRole(hit, @"AXWebArea", 16) : nil;
+  CFRelease(hit);
+  return result == kAXErrorSuccess && web && CFEqual((__bridge CFTypeRef)web, (__bridge CFTypeRef)area);
+}
+static bool isWebRoleList(NSURLComponents *url) {
+  if (![url.scheme isEqual:@"https"] || ![url.host isEqual:@"xyq.cbg.163.com"] ||
+      ![url.path isEqual:@"/web/advance/search"]) return false;
+  NSUInteger roleQueries = 0;
+  for (NSURLQueryItem *item in url.queryItems)
+    if ([item.name isEqual:@"search_type"]) {
+      if (![item.value isEqual:@"overall_search_role"]) return false;
+      roleQueries++;
+    }
+  return roleQueries == 1;
+}
+static double roleListScrollDistance(NSURLComponents *url, NSDictionary *toward,
+                                     NSDictionary *observed, CGRect expected,
+                                     CGRect row, CGRect content, double requested) {
+  if (![observed[@"rootRoleList"] isEqual:@YES] || !isWebRoleList(url) ||
+      CGRectIsEmpty(expected) || CGRectGetMinX(expected) < CGRectGetMinX(content) ||
+      CGRectGetMaxX(expected) > CGRectGetMaxX(content)) return 0;
+  if ([toward[@"kind"] isEqual:@"listing-detail"]) {
+    NSArray *hints = observed[@"rowHints"];
+    CGPoint center = CGPointMake(CGRectGetMidX(expected), CGRectGetMidY(expected));
+    if (![observed[@"hasThumb"] boolValue] || ![hints isKindOfClass:NSArray.class] ||
+        hints.count < 2 || CGRectIsEmpty(row) ||
+        !CGRectContainsPoint(CGRectInset(row, -2, -2), center)) return 0;
+  } else if (![toward[@"kind"] isEqual:@"refresh-list"]) return 0;
+  if (!((requested < 0 && CGRectGetMaxY(expected) <= CGRectGetMinY(content)) ||
+        (requested > 0 && CGRectGetMinY(expected) >= CGRectGetMaxY(content)))) return 0;
+  // Expose more of this list only. The actual control still needs fresh DOM
+  // hit testing and native verification before any click can be sent.
+  double distance = fabs(CGRectGetMidY(expected) - CGRectGetMidY(content));
+  return copysign(MIN(fabs(requested), MIN(distance, content.size.height)), requested);
+}
+static NSInteger countWebAreaScrollMatches(id root, NSDictionary *toward,
+                                           NSDictionary *observed,
+                                           CGRect expected, CGRect rowExpected,
+                                           CGRect content, double delta,
+                                           bool modernDetail, double deadline) {
+  if (!root) return 0;
+  // Use directional DFS, prioritizing layout containers intersecting expected
+  // or spanning past the viewport edge so tables/footers don't exhaust budget.
+  NSMutableArray *stack = [NSMutableArray arrayWithObject:root];
+  NSMutableArray *depths = [NSMutableArray arrayWithObject:@0];
+  NSInteger matches = 0;
+  int budget = 25000;
+  int steps = 0;
+  int visited = 0;
+  int maxDepth = 0;
+  NSString *expectedLabel = collapseAXWhitespace(observed[@"label"]);
+  NSMutableArray *labelHits = [NSMutableArray array];
+  CGRect targetBox = CGRectInset(expected, -24, -24);
+  double t0 = monotonicMs();
+  while (stack.count > 0) {
+    if ((steps++ & 63) == 0 && (check() || monotonicMs() >= deadline)) break;
+    id node = [stack lastObject];
+    [stack removeLastObject];
+    int depth = [[depths lastObject] intValue];
+    [depths removeLastObject];
+    visited++;
+    if (depth > maxDepth) maxDepth = depth;
+    AXUIElementRef el = (__bridge AXUIElementRef)node;
+    if (scrollNodeMatches(el, toward, observed, expected, rowExpected, content,
+                          delta, modernDetail)) {
+      matches++;
+      break;
+    }
+    if (expectedLabel.length > 0 && labelHits.count < 3) {
+      NSString *t = collapseAXWhitespace(str(el, kAXTitleAttribute));
+      NSString *d = collapseAXWhitespace(str(el, kAXDescriptionAttribute));
+      NSString *v = collapseAXWhitespace(str(el, kAXValueAttribute));
+      if ([t containsString:expectedLabel] || [d containsString:expectedLabel] ||
+          [v containsString:expectedLabel]) {
+        NSValue *b = bounds(el);
+        CGRect r = b ? NSRectToCGRect(b.rectValue) : CGRectZero;
+        [labelHits addObject:@{
+          @"role" : str(el, kAXRoleAttribute),
+          @"title" : t,
+          @"desc" : d,
+          @"value" : v,
+          @"hasBounds" : @(b != nil),
+          @"rect" : @{
+            @"x" : @(r.origin.x),
+            @"y" : @(r.origin.y),
+            @"w" : @(r.size.width),
+            @"h" : @(r.size.height),
+          },
+        }];
+      }
+    }
+    if (depth >= 48 || budget <= 0) continue;
+    NSArray *children = attr(el, kAXChildrenAttribute);
+    if (![children isKindOfClass:NSArray.class]) continue;
+    NSUInteger count = children.count;
+    NSUInteger cap = MIN(count, (NSUInteger)600);
+    NSUInteger start = delta > 0 ? count - cap : 0;
+    NSMutableArray *ordered = [NSMutableArray arrayWithCapacity:cap];
+    if (delta > 0) {
+      for (NSUInteger i = start; i < count && budget > 0; i++, budget--) {
+        [ordered addObject:children[i]];
+      }
+    } else {
+      for (NSUInteger i = cap; i > 0 && budget > 0; i--, budget--) {
+        [ordered addObject:children[start + i - 1]];
+      }
+    }
+    if (depth <= 12 && ordered.count <= 256) {
+      NSMutableArray *priority = [NSMutableArray arrayWithCapacity:ordered.count];
+      NSMutableArray *deferred = [NSMutableArray arrayWithCapacity:ordered.count];
+      for (id child in ordered) {
+        NSValue *childBounds = bounds((__bridge AXUIElementRef)child);
+        CGRect rect =
+            childBounds ? NSRectToCGRect(childBounds.rectValue) : CGRectZero;
+        bool clippedEdge =
+            (delta > 0 && CGRectGetMaxY(rect) >= CGRectGetMaxY(content) - 4) ||
+            (delta < 0 && CGRectGetMinY(rect) <= CGRectGetMinY(content) + 4);
+        if (!childBounds || CGRectIsEmpty(rect) ||
+            CGRectIntersectsRect(rect, targetBox) || clippedEdge) {
+          [priority addObject:child];
+        } else {
+          [deferred addObject:child];
+        }
+      }
+      for (id child in deferred) {
+        [stack addObject:child];
+        [depths addObject:@(depth + 1)];
+      }
+      for (id child in priority) {
+        [stack addObject:child];
+        [depths addObject:@(depth + 1)];
+      }
+    } else {
+      for (id child in ordered) {
+        [stack addObject:child];
+        [depths addObject:@(depth + 1)];
+      }
+    }
+  }
+  if (!matches) {
+    lastScrollDiagnostic = @{
+      @"visited" : @(visited),
+      @"maxDepth" : @(maxDepth),
+      @"elapsedMs" : @(monotonicMs() - t0),
+      @"timedOut" : @(monotonicMs() >= deadline),
+      @"label" : expectedLabel,
+      @"expected" : @{
+        @"x" : @(expected.origin.x),
+        @"y" : @(expected.origin.y),
+        @"w" : @(expected.size.width),
+        @"h" : @(expected.size.height),
+      },
+      @"content" : @{
+        @"x" : @(content.origin.x),
+        @"y" : @(content.origin.y),
+        @"w" : @(content.size.width),
+        @"h" : @(content.size.height),
+      },
+      @"labelHits" : labelHits,
+    };
+  }
+  return matches;
 }
 static NSString *waitForPageAX(id app, NSString *url, PageAXRead read,
     PageAXGuard guard, PageAXClock clock, void (^pause)(double), double deadline,
@@ -764,8 +1446,20 @@ static NSString *validateAndExecute(NSDictionary *request) {
   }
   double sx = content.size.width / vw, sy = content.size.height / vh;
   CGRect targetRect;
-  if (!mapCssRect(content, CGRectMake(x, y, w, h), vw, vh, &targetRect))
+  if (!mapCssRect(content, CGRectMake(x, y, w, h), vw, vh, &targetRect)) {
+    lastTargetDiagnostic = @{
+      @"phase" : @"viewport-coordinate-mapping",
+      @"viewport" : @[@(vw), @(vh)],
+      @"devicePixelRatio" : v[@"dpr"] ?: @0,
+      @"chromeWindow" : @[@(windowFrame.origin.x), @(windowFrame.origin.y),
+                           @(windowFrame.size.width), @(windowFrame.size.height)],
+      @"chromeContent" : @[@(content.origin.x), @(content.origin.y),
+                            @(content.size.width), @(content.size.height)],
+      @"axisScale" : @[@(sx), @(sy)],
+      @"targetCSS" : @[@(x), @(y), @(w), @(h)],
+    };
     return @"native-viewport-scale-mismatch";
+  }
   CGPoint point =
       CGPointMake(CGRectGetMidX(targetRect), CGRectGetMidY(targetRect));
   CGDirectDisplayID displays[8];
@@ -792,43 +1486,152 @@ static NSString *validateAndExecute(NSDictionary *request) {
   AXUIElementRef hit = NULL, system = AXUIElementCreateSystemWide();
   AXError status =
       AXUIElementCopyElementAtPosition(system, point.x, point.y, &hit);
-  CFRelease(system);
-  if (status != kAXErrorSuccess || !hit)
-    return @"native-hit-unavailable";
   pid_t hitPid = 0;
-  AXUIElementGetPid(hit, &hitPid);
+  if (hit) AXUIElementGetPid(hit, &hitPid);
+  NSString *kind = target[@"kind"];
+  if ([kind isEqual:@"scroll"] && (!hit || hitPid != pid)) {
+    NSMutableDictionary *diagnostic = [@{
+      @"phase" : @"scroll-anchor-ax-hit",
+      @"css" : @[@(x + w / 2), @(y + h / 2)],
+      @"viewport" : @[@(vw), @(vh)],
+      @"scale" : @[@(sx), @(sy)],
+      @"primary" : @[@(point.x), @(point.y)],
+      @"primaryHit" : hit ? @"other-app" : @"unavailable",
+      @"chromeContent" : @[@(content.origin.x), @(content.origin.y),
+                            @(content.size.width), @(content.size.height)],
+    } mutableCopy];
+    NSArray *anchors = proof[@"scrollAnchors"];
+    if ([anchors isKindOfClass:NSArray.class] && anchors.count <= 4) {
+      for (id raw in anchors) {
+        if (NSDate.date.timeIntervalSince1970 * 1000 >= proofDeadline) break;
+        if (![raw isKindOfClass:NSDictionary.class]) continue;
+        NSDictionary *anchor = raw;
+        CGRect css = CGRectMake([anchor[@"x"] doubleValue], [anchor[@"y"] doubleValue],
+                                [anchor[@"width"] doubleValue], [anchor[@"height"] doubleValue]);
+        CGRect frame;
+        if (css.size.width != 16 || css.size.height != 16 ||
+            !mapCssRect(content, css, vw, vh, &frame) || !CGRectContainsRect(screen, frame))
+          continue;
+        CGPoint candidate = CGPointMake(CGRectGetMidX(frame), CGRectGetMidY(frame));
+        AXUIElementRef candidateHit = NULL;
+        AXError candidateStatus =
+            AXUIElementCopyElementAtPosition(system, candidate.x, candidate.y, &candidateHit);
+        pid_t candidatePid = 0;
+        if (candidateHit) AXUIElementGetPid(candidateHit, &candidatePid);
+        id candidateArea = candidatePid == pid ? findParentWithRole(candidateHit, @"AXWebArea", 16) : nil;
+        if (candidateStatus == kAXErrorSuccess && candidateArea &&
+            CFEqual((__bridge CFTypeRef)candidateArea, (__bridge CFTypeRef)area)) {
+          if (hit) CFRelease(hit);
+          hit = candidateHit;
+          hitPid = candidatePid;
+          status = candidateStatus;
+          targetRect = frame;
+          point = candidate;
+          diagnostic[@"selected"] = @[@(candidate.x), @(candidate.y)];
+          scrollAnchorRecovery = diagnostic;
+          break;
+        }
+        if (candidateHit) CFRelease(candidateHit);
+      }
+    }
+    if (!scrollAnchorRecovery) lastScrollDiagnostic = diagnostic;
+  }
+  CFRelease(system);
+  if (status != kAXErrorSuccess || !hit) {
+    if (hit) CFRelease(hit);
+    return @"native-hit-unavailable";
+  }
+  if (hitPid != pid) {
+    if (!lastScrollDiagnostic)
+      lastTargetDiagnostic = @{
+        @"phase" : @"point-owned-by-other-application",
+        @"point" : @[@(point.x), @(point.y)],
+        @"chromeContent" : @[@(content.origin.x), @(content.origin.y),
+                              @(content.size.width), @(content.size.height)],
+      };
+    CFRelease(hit);
+    return @"native-hit-other-application";
+  }
   NSString *title = str(hit, kAXTitleAttribute),
            *description = str(hit, kAXDescriptionAttribute),
            *role = str(hit, kAXRoleAttribute);
   NSString *label = [NSString stringWithFormat:@"%@ %@", title, description];
-  if (hitPid != pid) {
-    CFRelease(hit);
-    return @"native-hit-other-application";
-  }
-  if ([label rangeOfString:@"支付|购买|下单|删除|授权|密码|登录"
+  if ([label rangeOfString:@"支付|购买|下单|删除|授权|密码|登录|询价"
                    options:NSRegularExpressionSearch]
           .location != NSNotFound) {
     CFRelease(hit);
     return @"sensitive-native-target";
   }
   NSValue *nativeHitFrame = bounds(hit);
-  if (!nativeHitFrame ||
-      !CGRectContainsPoint(NSRectToCGRect(nativeHitFrame.rectValue), point)) {
+  bool hitContainsPoint =
+      nativeHitFrame &&
+      CGRectContainsPoint(NSRectToCGRect(nativeHitFrame.rectValue), point);
+  NSDictionary *control = proof[@"control"];
+  NSString *tabName = target[@"name"];
+  bool modernDetailTab = [kind isEqual:@"detail-tab"] && [url.path hasPrefix:@"/web/equip/"] &&
+                         [control[@"tagName"] isEqual:@"LI"] && [control[@"label"] isEqual:tabName];
+  bool verifiedTabInWebArea = false;
+  if (!hitContainsPoint && modernDetailTab && [role isEqual:@"AXGroup"]) {
+    // Chromium can briefly report the geometry of a different content block after scrolling.
+    // The same focused web area must independently expose the exact tab label in the DOM box.
+    verifiedTabInWebArea = detailTabInWebArea(hit, area, tabName, targetRect,
+        monotonicMs() + MIN(240., proofDeadline - NSDate.date.timeIntervalSince1970 * 1000));
+    hitContainsPoint = verifiedTabInWebArea;
+  }
+  if (!hitContainsPoint && [kind isEqual:@"scroll"]) {
+    // Scroll targets viewport center; child flex/overflow containers can return
+    // empty/offset bounds even when enclosing web containers hold the pointer.
+    id parent = attr(hit, kAXParentAttribute);
+    for (int hop = 0; hop < 8 && parent && !hitContainsPoint; hop++) {
+      AXUIElementRef parentEl = (__bridge AXUIElementRef)parent;
+      pid_t parentPid = 0;
+      AXUIElementGetPid(parentEl, &parentPid);
+      if (parentPid != pid) break;
+      NSValue *pf = bounds(parentEl);
+      if (pf && CGRectContainsPoint(NSRectToCGRect(pf.rectValue), point)) {
+        hitContainsPoint = true;
+        nativeHitFrame = pf;
+        break;
+      }
+      parent = attr(parentEl, kAXParentAttribute);
+    }
+  }
+  if (!hitContainsPoint) {
+    CGRect hf = nativeHitFrame ? NSRectToCGRect(nativeHitFrame.rectValue) : CGRectZero;
+    lastScrollDiagnostic = @{
+      @"phase" : @"hit-bounds-mismatch",
+      @"kind" : kind ?: @"",
+      @"role" : role ?: @"",
+      @"title" : title ?: @"",
+      @"point" : @{@"x" : @(point.x), @"y" : @(point.y)},
+      @"hitFrame" : @{
+        @"x" : @(hf.origin.x),
+        @"y" : @(hf.origin.y),
+        @"w" : @(hf.size.width),
+        @"h" : @(hf.size.height),
+      },
+    };
     CFRelease(hit);
     return @"native-hit-bounds-mismatch";
   }
-  NSString *kind = target[@"kind"];
   CGRect nativeSliderFrame = CGRectNull;
-  NSDictionary *control = proof[@"control"];
+  double boundedListScroll = 0;
   if ([kind isEqual:@"return-to-list"] || [kind isEqual:@"refresh-list"]) {
     NSURLComponents *destination =
         [NSURLComponents componentsWithString:target[@"url"]];
     if (![destination.host isEqual:@"xyq.cbg.163.com"] ||
-        ![@[ @"/cgi-bin/equipquery.py", @"/cgi-bin/xyq_overall_search.py" ]
-            containsObject:destination.path] ||
+        ![@[
+          @"/cgi-bin/equipquery.py", @"/cgi-bin/xyq_overall_search.py",
+          @"/web/advance/search", @"/web/equip/list"
+        ] containsObject:destination.path] ||
         ([kind isEqual:@"refresh-list"] &&
          ![target[@"url"] isEqual:proof[@"url"]]))
       error = @"invalid-navigation-destination";
+    else if ([kind isEqual:@"refresh-list"] &&
+             [destination.path isEqual:@"/web/advance/search"]) {
+      if (!webSearchButtonAtHit(hit, area, control[@"label"], targetRect))
+        error = @"native-query-semantic-mismatch";
+    }
   } else if ([kind isEqual:@"market-entry"]) {
     NSDictionary *paths = @{
       @"equipment" : @"/cgi-bin/equipquery.py?act=show_overall_search_equip",
@@ -849,69 +1652,84 @@ static NSString *validateAndExecute(NSDictionary *request) {
       error = @"native-market-entry-mismatch";
   } else if ([kind isEqual:@"scroll"]) {
     NSDictionary *toward = target[@"toward"],
-                 *observed = proof[@"scrollTarget"], *r = observed[@"rect"];
+                 *observed = proof[@"scrollTarget"], *r = observed[@"rect"],
+                 *rr = observed[@"rowRect"];
     double delta = [target[@"deltaY"] doubleValue];
     if (![toward isKindOfClass:NSDictionary.class] ||
         ![toward isEqual:observed[@"semantic"]] || !isfinite(delta) ||
-        fabs(delta) < 1 || fabs(delta) > MIN(vh * 0.65, 800))
+        fabs(delta) < 1 || fabs(delta) > MIN(vh * 2.75, 2850))
       error = @"native-unbounded-scroll";
     CGRect expected = CGRectMake(content.origin.x + [r[@"x"] doubleValue] * sx,
                                  content.origin.y + [r[@"y"] doubleValue] * sy,
                                  [r[@"width"] doubleValue] * sx,
                                  [r[@"height"] doubleValue] * sy);
-    NSString *targetKind = toward[@"kind"];
+    CGRect rowExpected =
+        [rr isKindOfClass:NSDictionary.class]
+            ? CGRectMake(content.origin.x + [rr[@"x"] doubleValue] * sx,
+                         content.origin.y + [rr[@"y"] doubleValue] * sy,
+                         [rr[@"width"] doubleValue] * sx,
+                         [rr[@"height"] doubleValue] * sy)
+            : CGRectZero;
     NSInteger matches = 0;
+    bool modernDetail = [url.path hasPrefix:@"/web/equip/"];
     for (id node in nodes) {
-      AXUIElementRef el = (__bridge AXUIElementRef)node;
-      NSString *name = str(el, kAXTitleAttribute),
-               *desc = str(el, kAXDescriptionAttribute),
-               *identifier = str(el, CFSTR("AXDOMIdentifier"));
-      bool semantic = false;
-      if ([targetKind isEqual:@"listing-detail"]) {
-        NSURLComponents *u =
-            [NSURLComponents componentsWithString:str(el, CFSTR("AXURL"))];
-        NSString *server = nil, *eid = nil;
-        for (NSURLQueryItem *q in u.queryItems) {
-          if ([q.name isEqual:@"s"])
-            server = q.value;
-          if ([q.name isEqual:@"eid"])
-            eid = q.value;
-        }
-        semantic = [u.host isEqual:@"xyq.cbg.163.com"] &&
-                   [u.path isEqual:@"/equip"] &&
-                   [server isEqual:toward[@"serverId"]] &&
-                   [eid isEqual:toward[@"eid"]];
-      } else if ([@[
-                   @"detail-tab", @"detail-subtab", @"detail-entry",
-                   @"inspect-item"
-                 ] containsObject:targetKind])
-        semantic =
-            [name isEqual:toward[@"name"]] || [desc isEqual:toward[@"name"]];
-      else if ([@[ @"market-field", @"query-field" ] containsObject:targetKind])
-        semantic = [identifier isEqual:toward[@"field"]];
-      else if ([targetKind isEqual:@"next-page"])
-        semantic = [name isEqual:@"下一页"] || [desc isEqual:@"下一页"];
-      else if ([@[ @"jump-page", @"market-page" ] containsObject:targetKind])
-        semantic = [name isEqual:[toward[@"page"] stringValue]];
-      else if ([targetKind isEqual:@"market-reset"])
-        semantic = [identifier isEqual:@"reset_all"];
-      else if ([targetKind isEqual:@"market-reset-server"])
-        semantic = [identifier isEqual:@"btn_reset_user_server"];
-      else if ([targetKind isEqual:@"market-submit"])
-        semantic = [identifier isEqual:observed[@"controlId"]] &&
-                   [identifier hasPrefix:@"btn_"];
-      else
-        semantic = [name isEqual:observed[@"label"]] &&
-                   [observed[@"label"] length] > 0;
-      NSValue *candidate = semantic ? bounds(el) : nil;
-      if (candidate &&
-          CGRectIntersectsRect(NSRectToCGRect(candidate.rectValue), expected))
+      if (scrollNodeMatches((__bridge AXUIElementRef)node, toward, observed,
+                            expected, rowExpected, content, delta, modernDetail)) {
         matches++;
+        break;
+      }
     }
-    if (!matches || CGRectContainsRect(content, expected) ||
-        (delta > 0 && CGRectGetMaxY(expected) <= CGRectGetMaxY(content)) ||
-        (delta < 0 && CGRectGetMinY(expected) >= CGRectGetMinY(content)))
+    double fallback = error ? 0 : roleListScrollDistance(
+        url, toward, observed, expected, rowExpected, content, delta * sy);
+    if (!matches && area)
+      matches = countWebAreaScrollMatches(
+          area, toward, observed, expected, rowExpected, content, delta, modernDetail,
+          monotonicMs() + MIN(fabs(fallback) >= 1.0 ? 180.0 : 700.0,
+                            MAX(50.0, proofDeadline - NSDate.date.timeIntervalSince1970 * 1000)));
+    if (!matches && fabs(fallback) >= 1.0 && area && !check() &&
+        verifiedChromeScrollPoint(point, pid, area)) {
+      boundedListScroll = fallback;
+      matches = 1;
+      NSMutableDictionary *recovery = scrollAnchorRecovery ? [scrollAnchorRecovery mutableCopy]
+                                                           : [NSMutableDictionary dictionary];
+      recovery[@"scrollScope"] = @"official-role-list";
+      recovery[@"distance"] = @(fallback);
+      scrollAnchorRecovery = recovery;
+    }
+    if (!matches) {
+      if ([toward[@"kind"] isEqual:@"listing-detail"] && isWebRoleList(url)) {
+        NSMutableDictionary *detail = [lastScrollDiagnostic ?: @{} mutableCopy];
+        detail[@"roleListViewportConfirmed"] = @([observed[@"rootRoleList"] isEqual:@YES]);
+        detail[@"rowHints"] = @([observed[@"rowHints"] isKindOfClass:NSArray.class]
+                                    ? [observed[@"rowHints"] count] : 0);
+        detail[@"rowContainsAvatarCenter"] =
+            @(CGRectContainsPoint(rowExpected, CGPointMake(CGRectGetMidX(expected), CGRectGetMidY(expected))));
+        detail[@"fallbackDistance"] = @(fallback);
+        lastScrollDiagnostic = detail;
+      }
+      NSString *guardError = check();
+      error = guardError ?: @"native-scroll-target-unverified";
+    } else if (CGRectContainsRect(content, expected) ||
+               (delta > 0 && CGRectGetMaxY(expected) <= CGRectGetMaxY(content)) ||
+               (delta < 0 && CGRectGetMinY(expected) >= CGRectGetMinY(content))) {
+      lastScrollDiagnostic = @{
+        @"phase" : @"already-in-viewport",
+        @"delta" : @(delta),
+        @"expected" : @{
+          @"x" : @(expected.origin.x),
+          @"y" : @(expected.origin.y),
+          @"w" : @(expected.size.width),
+          @"h" : @(expected.size.height),
+        },
+        @"content" : @{
+          @"x" : @(content.origin.x),
+          @"y" : @(content.origin.y),
+          @"w" : @(content.size.width),
+          @"h" : @(content.size.height),
+        },
+      };
       error = @"native-scroll-target-unverified";
+    }
   } else if ([kind isEqual:@"market-level-handle"]) {
     NSDictionary *slider = proof[@"slider"];
     NSString *sliderId = [target[@"category"] isEqual:@"jewelry"]
@@ -1057,15 +1875,30 @@ static NSString *validateAndExecute(NSDictionary *request) {
         ![domId isEqual:expectedId])
       error = @"native-market-control-mismatch";
   } else if ([kind isEqual:@"sort"]) {
-    NSString *expected =
+    NSString *field =
         [target[@"value"] componentsSeparatedByString:@" "].firstObject;
-    if ([expected isEqual:@"selling_time"])
-      expected = @"上架";
-    else if ([expected isEqual:@"expire_time"])
-      expected = @"到期";
-    if (![@[ @"初防", @"初伤", @"初灵", @"初血", @"初敏", @"上架", @"到期" ]
-            containsObject:expected] ||
-        [label rangeOfString:expected].location == NSNotFound)
+    NSDictionary *sortPatterns = @{
+      @"初防" : @"初防",
+      @"初伤" : @"初伤",
+      @"初灵" : @"初灵",
+      @"初血" : @"初血",
+      @"初敏" : @"初敏",
+      @"selling_time" : @"上架",
+      @"expire_time" : @"到期|剩余时间",
+      @"recommd" : @"综合排序|推荐排序",
+      @"equip_level" : @"等级",
+      @"price" : @"价格",
+      @"collect_num" : @"收藏",
+      @"expt_gongji" : @"攻修",
+      @"expt_fangyu" : @"防修",
+      @"expt_fashu" : @"法修",
+      @"expt_kangfa" : @"抗法"
+    };
+    NSString *pattern = sortPatterns[field];
+    NSString *sortLabel = appendNodeText(hit, label, false, false, true);
+    if (!pattern.length ||
+        [sortLabel rangeOfString:pattern options:NSRegularExpressionSearch]
+                .location == NSNotFound)
       error = @"native-sort-semantic-mismatch";
   } else if ([kind isEqual:@"listing-detail"]) {
     NSMutableArray *links = [NSMutableArray arrayWithObject:(__bridge id)hit];
@@ -1074,46 +1907,217 @@ static NSString *validateAndExecute(NSDictionary *request) {
       [links addObject:parent];
     bool found = false;
     for (id node in links) {
-      NSURLComponents *u = [NSURLComponents
-          componentsWithString:str((__bridge AXUIElementRef)node,
-                                   CFSTR("AXURL"))];
-      if (![u.host isEqual:@"xyq.cbg.163.com"] || ![u.path isEqual:@"/equip"])
-        continue;
-      NSString *server = nil, *eid = nil;
-      for (NSURLQueryItem *query in u.queryItems) {
-        if ([query.name isEqual:@"s"])
-          server = query.value;
-        if ([query.name isEqual:@"eid"])
-          eid = query.value;
-      }
-      found =
-          [server isEqual:target[@"serverId"]] && [eid isEqual:target[@"eid"]];
-      if (found)
+      if (legacyDetailLinkMatches((__bridge AXUIElementRef)node,
+                                  target[@"serverId"], target[@"eid"])) {
+        found = true;
         break;
+      }
     }
-    if (!found)
+    if (!found && [proof[@"href"] isKindOfClass:NSString.class] &&
+        [proof[@"href"] length] > 0) {
+      id row = findParentWithRole(hit, @"AXRow", 6);
+      if (row) {
+        for (id descNode in tree((__bridge AXUIElementRef)row, 0)) {
+          if (legacyDetailLinkMatches((__bridge AXUIElementRef)descNode,
+                                      target[@"serverId"], target[@"eid"])) {
+            found = true;
+            break;
+          }
+        }
+      }
+    }
+    if (!found && [url.path isEqual:@"/web/advance/search"] &&
+        [control[@"className"] isKindOfClass:NSString.class] &&
+        [control[@"className"] containsString:@"product-item-thumb"] &&
+        [proof[@"rowRect"] isKindOfClass:NSDictionary.class]) {
+      NSDictionary *rr = proof[@"rowRect"];
+      CGRect rowExpected =
+          CGRectMake(content.origin.x + [rr[@"x"] doubleValue] * sx,
+                     content.origin.y + [rr[@"y"] doubleValue] * sy,
+                     [rr[@"width"] doubleValue] * sx,
+                     [rr[@"height"] doubleValue] * sy);
+      CGRect avatarExpected = CGRectMake(content.origin.x + x * sx,
+                                         content.origin.y + y * sy, w * sx, h * sy);
+      found = webRowThumbMatches(hit, proof[@"rowHints"],
+                                 rowExpected, content, false, 0);
+      id hitArea = [role isEqual:@"AXWebArea"]
+          ? (__bridge id)hit
+          : findParentWithRole(hit, @"AXWebArea", 14);
+      id hitWindow = attr(hit, kAXWindowAttribute);
+      bool sameArea = hitArea && [hitArea isEqual:area];
+      bool sameWindow = [hitWindow isEqual:window];
+      CGRect hitFrame = NSRectToCGRect(nativeHitFrame.rectValue);
+      if (!found && sameArea && [role isEqual:@"AXGroup"] &&
+          sameFrameEdges(hitFrame, avatarExpected, 6) &&
+          CGRectContainsRect(rowExpected, avatarExpected)) {
+        // Chrome may expose the thumbnail itself as an AXGroup without a row
+        // ancestor. All four edges still have to independently match its DOM box.
+        found = true;
+      }
+      NSDictionary *listFrame = proof[@"listFrame"];
+      if (!found && sameArea && sameWindow &&
+          ([@[@"AXGroup", @"AXWebArea"] containsObject:role]) &&
+          [listFrame isKindOfClass:NSDictionary.class]) {
+        CGRect listExpected = CGRectMake(
+            content.origin.x + [listFrame[@"x"] doubleValue] * sx,
+            content.origin.y + [listFrame[@"y"] doubleValue] * sy,
+            [listFrame[@"width"] doubleValue] * sx,
+            [listFrame[@"height"] doubleValue] * sy);
+        // Chromium exposes either the clipped results group or its web area.
+        // The verified DOM row and avatar still need to fit inside both frames.
+        CGRect nativeFrame = [role isEqual:@"AXGroup"] ? listExpected : content;
+        found = sameFrameEdges(hitFrame, nativeFrame, 6) &&
+                CGRectContainsRect(listExpected, avatarExpected) &&
+                CGRectContainsRect(hitFrame, avatarExpected) &&
+                CGRectContainsRect(rowExpected, avatarExpected);
+      }
+      if (!found && (sameArea || ([role isEqual:@"AXGroup"] && sameWindow))) {
+        found = webAvatarAtPoint(area, point, avatarExpected, rowExpected, content,
+                                proof[@"rowHints"], monotonicMs() + MIN(380.0,
+                                  proofDeadline - NSDate.date.timeIntervalSince1970 * 1000));
+      }
+      if (!found && !lastTargetDiagnostic)
+        lastTargetDiagnostic = @{
+          @"phase" : @"avatar-hit-unverified",
+          @"hitRole" : role,
+          @"sameArea" : @(sameArea),
+          @"sameWindow" : @(sameWindow),
+          @"hitWidth" : @(hitFrame.size.width),
+          @"hitHeight" : @(hitFrame.size.height),
+          @"expectedWidth" : @(avatarExpected.size.width),
+          @"expectedHeight" : @(avatarExpected.size.height),
+          @"dx" : @(hitFrame.origin.x - avatarExpected.origin.x),
+          @"dy" : @(hitFrame.origin.y - avatarExpected.origin.y),
+        };
+    }
+    if (!found) {
+      if (!lastTargetDiagnostic)
+        lastTargetDiagnostic = @{
+          @"phase" : @"avatar-row-missing",
+          @"hitRole" : role,
+          @"hasRowRect" : @([proof[@"rowRect"] isKindOfClass:NSDictionary.class]),
+          @"hasThumbControl" : @([control[@"className"] isKindOfClass:NSString.class] &&
+                                 [control[@"className"] containsString:@"product-item-thumb"]),
+        };
       error = @"native-detail-semantic-mismatch";
+    }
+  } else if ([kind isEqual:@"dismiss-detail-tooltip"]) {
+    if (![url.path hasPrefix:@"/web/equip/"] ||
+        ![@[@"HTML", @"BODY", @"DIV", @"MAIN", @"SECTION"] containsObject:control[@"tagName"] ?: @""] ||
+        ![@[@"AXGroup", @"AXWebArea", @"AXScrollArea", @"AXLayoutArea"] containsObject:role])
+      error = @"native-detail-pointer-rest-unverified";
   } else if ([kind isEqual:@"next-page"]) {
-    if (![title isEqual:@"下一页"] && ![description isEqual:@"下一页"])
+    NSString *nextLabel = appendNodeText(hit, label, false, false, true);
+    if (![title isEqual:@"下一页"] && ![description isEqual:@"下一页"] &&
+        [nextLabel rangeOfString:@"下一页"].location == NSNotFound)
       error = @"native-next-page-semantic-mismatch";
   } else if ([@[
                @"detail-tab", @"detail-subtab", @"detail-entry", @"inspect-item"
              ] containsObject:kind]) {
     NSString *name = target[@"name"];
-    if (![name isKindOfClass:NSString.class] || !name.length ||
-        [label rangeOfString:name].location == NSNotFound)
+    bool matched = verifiedTabInWebArea ||
+                   ([name isKindOfClass:NSString.class] && name.length &&
+                    [label rangeOfString:name].location != NSNotFound);
+    if (!matched && modernDetailTab &&
+        CGRectContainsRect(CGRectInset(targetRect, -4, -4),
+                           NSRectToCGRect(nativeHitFrame.rectValue))) {
+      // Chrome can expose the clickable LI as a group and the actual label
+      // through the value of its static-text child.
+      matched = detailTabNodeMatches(hit, name, targetRect);
+      NSArray *children = attr(hit, kAXChildrenAttribute);
+      if (!matched && [children isKindOfClass:NSArray.class] && children.count <= 8) {
+        for (id child in children) {
+          if (detailTabNodeMatches((__bridge AXUIElementRef)child, name, targetRect)) {
+            matched = true;
+            break;
+          }
+        }
+      }
+    }
+    if (!matched && modernDetailTab && [role isEqual:@"AXGroup"] &&
+        CGRectContainsRect(NSRectToCGRect(nativeHitFrame.rectValue), targetRect)) {
+      // Chrome can return the surrounding group at the exact point. Require
+      // the focused web area's own tab label inside the same target rectangle.
+      matched = detailTabInWebArea(hit, area, name, targetRect,
+          monotonicMs() + MIN(240., proofDeadline - NSDate.date.timeIntervalSince1970 * 1000));
+    }
+    if (!matched && ([@[@"detail-entry", @"inspect-item"] containsObject:kind]) &&
+        [url.path hasPrefix:@"/web/equip/"] && [control[@"tagName"] isEqual:@"IMG"]) {
+      NSString *source = entryPortraitSource(proof[@"entryPortrait"], target);
+      CGRect imageFrame = targetRect;
+      NSString *verifiedEquipment = equipmentIconSource(proof[@"equipmentIcon"], target);
+      if (verifiedEquipment) {
+        NSDictionary *icon = proof[@"equipmentIcon"];
+        if ([icon[@"rect"] isKindOfClass:NSDictionary.class]) {
+          NSDictionary *box = icon[@"rect"];
+          if (mapCssRect(content, CGRectMake([box[@"x"] doubleValue], [box[@"y"] doubleValue],
+                          [box[@"width"] doubleValue], [box[@"height"] doubleValue]),
+                         vw, vh, &imageFrame) && CGRectContainsRect(imageFrame, targetRect))
+            source = verifiedEquipment;
+        }
+      }
+      if (source || officialDetailImageContainer(target)) {
+        matched = officialDetailImageMatches(hit, target, imageFrame, content, source);
+        if (!matched &&
+            ([@[@"AXCell", @"AXGroup"] containsObject:role] ||
+             ([target[@"location"] isEqual:@"RolePetShipin"] && [(__bridge id)hit isEqual:area])))
+          matched = officialDetailImageInGroup(
+              hit, area, window, target, imageFrame, content, source,
+              monotonicMs() + MIN(380.0, proofDeadline - NSDate.date.timeIntervalSince1970 * 1000));
+      }
+    }
+    if (!matched) {
+      if ([@[@"detail-tab", @"detail-entry", @"inspect-item"] containsObject:kind])
+        lastTargetDiagnostic = @{
+          @"phase" : @"detail-control-unverified",
+          @"hitRole" : role,
+          @"hitWidth" : @(nativeHitFrame.rectValue.size.width),
+          @"hitHeight" : @(nativeHitFrame.rectValue.size.height),
+          @"targetWidth" : @(targetRect.size.width),
+          @"targetHeight" : @(targetRect.size.height),
+          @"hasEntryPortrait" : @([proof[@"entryPortrait"] isKindOfClass:NSDictionary.class]),
+        };
       error = @"native-target-semantic-mismatch";
+    }
   } else if ([kind isEqual:@"query"]) {
-    if ([label rangeOfString:@"搜索|查询" options:NSRegularExpressionSearch]
-            .location == NSNotFound)
+    NSString *stage = target[@"stage"];
+    NSString *queryPattern = @"搜索|查询";
+    if ([stage isEqual:@"web-server-age"]) {
+      NSDictionary *agePatterns = @{
+        @"3" : @"3年以上",
+        @"2" : @"1到3年",
+        @"1" : @"1年(?:以)?内",
+      };
+      queryPattern = agePatterns[target[@"age"]] ?: @"";
+    }
+    if (!queryPattern.length) {
       error = @"native-query-semantic-mismatch";
+    } else {
+      NSString *queryLabel = appendNodeText(hit, label, true, true, false);
+      if ([queryLabel rangeOfString:queryPattern
+                           options:NSRegularExpressionSearch].location == NSNotFound) {
+        queryLabel = appendNodeText(hit, queryLabel, false, false, true);
+      }
+      if ([queryLabel rangeOfString:queryPattern
+                           options:NSRegularExpressionSearch].location == NSNotFound)
+        error = @"native-query-semantic-mismatch";
+    }
   } else if ([@[ @"jump-page", @"query-field" ] containsObject:kind]) {
     NSString *pattern = [kind isEqual:@"jump-page"] ? @"页"
                         : [target[@"field"] containsString:@"price"]
                             ? @"价格|价"
                             : @"等级|级";
-    if ([kind isEqual:@"jump-page"] && [role isEqual:@"AXLink"] &&
-        [title isEqual:[target[@"page"] stringValue]]) {
+    NSString *pageText = [kind isEqual:@"jump-page"] ? [target[@"page"] stringValue] : nil;
+    NSString *jumpLabel =
+        [kind isEqual:@"jump-page"]
+            ? appendNodeText(hit, label, false, false, true)
+            : label;
+    NSCharacterSet *ws = NSCharacterSet.whitespaceAndNewlineCharacterSet;
+    NSString *trimmedJump =
+        [jumpLabel stringByTrimmingCharactersInSet:ws];
+    if ([kind isEqual:@"jump-page"] &&
+        (([role isEqual:@"AXLink"] && [title isEqual:pageText]) ||
+         [trimmedJump isEqual:pageText])) {
     } else if (![role isEqual:@"AXTextField"] ||
                [label rangeOfString:pattern options:NSRegularExpressionSearch]
                        .location == NSNotFound)
@@ -1123,25 +2127,47 @@ static NSString *validateAndExecute(NSDictionary *request) {
   id verifiedHit = CFBridgingRelease(hit);
   if (error)
     return error;
-  if ([kind isEqual:@"return-to-list"] || [kind isEqual:@"refresh-list"]) {
+  if ([kind isEqual:@"return-to-list"] ||
+      ([kind isEqual:@"refresh-list"] &&
+       ![url.path isEqual:@"/web/advance/search"])) {
     error = key([kind isEqual:@"refresh-list"]
                     ? 15
                     : ([proof[@"ownedChildTab"] boolValue] ? 13 : 33),
                 kCGEventFlagMaskCommand);
     return error;
   }
-  error = post(CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, point,
-                                       kCGMouseButtonLeft));
+  // Moving the pointer to a click/scroll/key target does not dispatch the action yet.
+  bool hoverOnly = [kind isEqual:@"inspect-item"] || [kind isEqual:@"dismiss-detail-tooltip"];
+  error = postEvent(CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, point,
+                                            kCGMouseButtonLeft),
+                    hoverOnly);
   if ([kind isEqual:@"scroll"]) {
-    if (!error)
-      error = post(CGEventCreateScrollWheelEvent(
-          NULL, kCGScrollEventUnitPixel, 1,
-          (int32_t)-round([target[@"deltaY"] doubleValue] * sy)));
+    double distance = boundedListScroll ? boundedListScroll : [target[@"deltaY"] doubleValue] * sy;
+    double remaining = -round(distance);
+    while (!error && fabs(remaining) >= 1.0) {
+      if (scrollAnchorRecovery && !verifiedChromeScrollPoint(point, pid, area))
+        return @"native-scroll-anchor-changed";
+      double step =
+          remaining > 0 ? MIN(remaining, 450.0) : MAX(remaining, -450.0);
+      error = post(CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel,
+                                                 1, (int32_t)llround(step)));
+      remaining -= step;
+      if (!error && fabs(remaining) >= 1.0) {
+        usleep(8000);
+        error = pageInputGuard(request, pid);
+      }
+    }
     return error;
   }
-  if (!error && ![kind isEqual:@"inspect-item"]) {
+  if (!error && !hoverOnly) {
+    usleep(8000);
+    error = pageInputGuard(request, pid);
+  }
+  if (!error && !hoverOnly) {
     error = post(CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDown, point,
                                          kCGMouseButtonLeft));
+    if (!error && ![kind isEqual:@"market-level-handle"])
+      usleep(8000);
     if (error || ![kind isEqual:@"market-level-handle"])
       releaseButton(point);
   }
@@ -1162,7 +2188,7 @@ static NSString *validateAndExecute(NSDictionary *request) {
   if (error && [kind isEqual:@"market-level-handle"])
     releaseButton(point);
   if (!error && [kind isEqual:@"jump-page"] &&
-      ![control[@"tagName"] isEqual:@"A"]) {
+      [control[@"tagName"] isEqual:@"INPUT"]) {
     error = inputText([target[@"page"] stringValue], true, request,
       (__bridge AXUIElementRef)verifiedHit, pid, NSRectToCGRect(nativeHitFrame.rectValue));
     if (!error)
@@ -1193,6 +2219,15 @@ static NSString *validateAndExecute(NSDictionary *request) {
 static void observeInputPreemption(bool disabled, bool foreignInput, const InputEventMetadata *event) {
   bool owned = atomic_load_explicit(&ownsInput, memory_order_acquire);
   if (event && (disabled || (foreignInput && owned))) {
+    // The tap has one run-loop writer. Publish the grant last so a stale stop
+    // cannot pick up a subsequent grant's event while the record is changing.
+    uint64_t epoch = atomic_load(&inputGrantEpoch);
+    if (owned && epoch && atomic_load(&interruptedEpoch) != epoch) {
+      atomic_store(&interruptedEpoch, 0);
+      atomic_store(&interruptedType, event->type);
+      atomic_store(&interruptedTimeNs, event->timestampNs);
+      atomic_store(&interruptedEpoch, epoch);
+    }
     unsigned empty = 0;
     // Immutable first-event snapshot: no lock, allocation, Objective-C or I/O here.
     if (atomic_compare_exchange_strong_explicit(&preemptionRecordState, &empty, 1,
@@ -1343,6 +2378,21 @@ int main(int argc, const char **argv) {
       if (activityCommand(newEnd) || ownsInput || activeActivity) return 1;
       observeInputPreemption(false, true, NULL);
       if (preempted) return 1; // Input after activity end is idle input.
+      NSDictionary *laterLease = @{@"activityId": @"later-guard", @"authorizationEpoch": @3,
+        @"stopEpoch": @0, @"browserSessionEpoch": acceptedSessionEpoch};
+      pthread_mutex_lock(&activityLock);
+      activeActivity = laterLease; publishInputOwnership();
+      pthread_mutex_unlock(&activityLock);
+      if (activityPreemptionDiagnostic(laterLease).count) return 1;
+      InputEventMetadata later = {.type = kCGEventKeyDown, .timestampNs = inputAbsoluteNs()};
+      observeInputPreemption(false, true, &later);
+      observeInputPreemption(false, true, &event);
+      NSDictionary *nextRecord = activityPreemptionDiagnostic(laterLease);
+      if (!preempted || [nextRecord[@"eventType"] unsignedIntValue] != kCGEventKeyDown ||
+          ![nextRecord[@"recordScope"] isEqual:@"first-preemption-in-activity"] ||
+          ![activityPreemptionDiagnostic(newLease) isEqual:observed] ||
+          ![inputPreemptionDiagnostic() isEqual:observed]) return 1;
+      preempted = false;
       pthread_mutex_lock(&activityLock);
       activeActivity = newLease; releaseInputOwnership();
       pthread_mutex_unlock(&activityLock);
@@ -1364,7 +2414,7 @@ int main(int argc, const char **argv) {
       observeInputPreemption(false, true, NULL);
       if (!stopped || tapReady) return 1; // Idle gating never clears an explicit stop/disabled tap.
       writeResult(@{@"kind": @"input-preemption-self-test", @"ok": @YES,
-        @"checks": @14, @"osInputPosted": @NO});
+        @"checks": @16, @"osInputPosted": @NO});
       return 0;
     }
     if (argc > 1 && strcmp(argv[1], "--self-test") == 0) {
@@ -1385,6 +2435,26 @@ int main(int argc, const char **argv) {
                      &mapped) ||
           mapCssRect(content, css, 0, 800, &mapped) ||
           mapCssRect(content, CGRectMake(NAN, 0, 20, 20), 1200, 800, &mapped))
+        return 1;
+      NSURLComponents *roleList = [NSURLComponents componentsWithString:
+          @"https://xyq.cbg.163.com/web/advance/search?search_type=overall_search_role&page=2"];
+      NSDictionary *toward = @{ @"kind" : @"listing-detail" };
+      NSDictionary *observed = @{ @"rootRoleList" : @YES, @"hasThumb" : @YES,
+                                  @"rowHints" : @[@"服务器", @"门派"] };
+      CGRect hiddenAvatar = CGRectMake(-1380, -460, 40, 40),
+             hiddenRow = CGRectMake(-1400, -470, 1000, 60);
+      if (roleListScrollDistance(roleList, toward, observed, hiddenAvatar,
+                                 hiddenRow, content, -1500) != -800 ||
+          roleListScrollDistance(roleList, toward, observed, hiddenAvatar,
+                                 CGRectInset(hiddenAvatar, 5, 5), content, -1500) != -800 ||
+          roleListScrollDistance(roleList, toward, observed, hiddenAvatar,
+                                 CGRectOffset(hiddenRow, 0, 100), content, -1500) != 0 ||
+          roleListScrollDistance(roleList, toward, observed, hiddenAvatar,
+                                 hiddenRow, content, 200) != 0 ||
+          roleListScrollDistance(roleList, toward, observed, hiddenAvatar,
+                                 CGRectZero, content, -200) != 0 ||
+          roleListScrollDistance(roleList, toward, @{}, hiddenAvatar,
+                                 hiddenRow, content, -200) != 0)
         return 1;
       DesktopGuard ready = {false, false, true, true, true, false, true, true};
       if (guardFailure(ready))
@@ -1420,6 +2490,19 @@ int main(int argc, const char **argv) {
         !completeTextSelection(@"😀3", CFRangeMake(0, 3)) ||
         !unchangedTextFrame(CGRectMake(10, 20, 100, 30), CGRectMake(10, 20, 100, 30)) ||
         unchangedTextFrame(CGRectMake(10, 20, 100, 30), CGRectMake(12, 20, 100, 30))) return 1;
+      CGRect searchButton = CGRectMake(513, 513, 75, 26);
+      if (!webSearchButtonMatches(@"全服搜索", @" 全服搜索 ", searchButton, searchButton) ||
+          !webSearchButtonMatches(@"全服搜索", @"全服搜索", searchButton,
+                                  CGRectOffset(searchButton, 1, -1)) ||
+          webSearchButtonMatches(@"全服搜索", @"搜索", searchButton, searchButton) ||
+          webSearchButtonMatches(@"全服搜索", @"全服搜索", searchButton,
+                                 CGRectInset(searchButton, 12, 4)) ||
+          webSearchButtonMatches(@"全服搜索", @"全服搜索", searchButton,
+                                 CGRectOffset(searchButton, 0, 26))) return 1;
+      if (!canRecheckWebRefresh(@"refresh-list", @"native-query-semantic-mismatch", false) ||
+          canRecheckWebRefresh(@"refresh-list", @"native-query-semantic-mismatch", true) ||
+          canRecheckWebRefresh(@"query", @"native-query-semantic-mismatch", false) ||
+          canRecheckWebRefresh(@"refresh-list", @"native-hit-other-application", false)) return 1;
       CGSize desktop = CGSizeMake(1440, 900);
       NativeDisplayMode one = {1440, 900, 1440, 900, 0}, two = {1440, 900, 2880, 1800, 0};
       if (!displayScaleMatches(desktop, one, 1, 1) ||
@@ -1436,7 +2519,7 @@ int main(int argc, const char **argv) {
         displayScaleMatches(desktop, two, 1, -2) ||
         displayScaleMatches(desktop, two, 0, 2) ||
         displayScaleMatches(desktop, two, 1, NAN)) return 1;
-      puts("native activity, query-field, coordinate and desktop-guard self-tests passed (55 "
+      puts("native activity, query-field, coordinate and desktop-guard self-tests passed (70 "
            "assertions, no input posted)");
       return 0;
     }
@@ -1508,6 +2591,7 @@ int main(int argc, const char **argv) {
     dispatch_source_t activityWatchdog = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
     dispatch_source_set_timer(activityWatchdog, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), 100 * NSEC_PER_MSEC, 10 * NSEC_PER_MSEC);
     dispatch_source_set_event_handler(activityWatchdog, ^{
+      if (atomic_load_explicit(&executingCommand, memory_order_acquire)) return;
       @autoreleasepool {
         pthread_mutex_lock(&activityLock);
         NSDictionary *lease = activeActivity;
@@ -1611,26 +2695,61 @@ int main(int argc, const char **argv) {
             }
           } else if ([command isEqual:@"execute"]) {
             postedAny = false;
-            NSString *error = validateAndExecute(request);
-            if (!error && postedAny) { pthread_mutex_lock(&activityLock); lastPostedAction = actionId; pthread_mutex_unlock(&activityLock); }
-            if (error) invalidateActivityFor(request[@"plan"][@"activity"], error, true);
-            writeResult(error ? @{
-              @"ok" : @NO,
-              @"actionId" : actionId,
-              @"error" : error,
-              @"inputPreemption": inputPreemptionDiagnostic(),
-              @"posted" : @(postedAny)
+            lastScrollDiagnostic = nil;
+            scrollAnchorRecovery = nil;
+            lastTargetDiagnostic = nil;
+            atomic_store_explicit(&executingCommand, true, memory_order_release);
+            NSString *error = nil;
+            @try {
+              error = validateAndExecute(request);
+            } @finally {
+              atomic_store_explicit(&executingCommand, false, memory_order_release);
             }
-                              : @{
-                                  @"ok" : @YES,
-                                  @"actionId" : actionId,
-                                  @"state" : @"input_posted_result_unconfirmed",
-                                  @"posted" : @(postedAny),
-                                  @"scrollFromY" :
-                                          request[@"proof"][@"scrollTarget"]
-                                                 [@"rect"][@"y"]
-                                      ?: @0
-                                });
+            if (!error && postedAny) { pthread_mutex_lock(&activityLock); lastPostedAction = actionId; pthread_mutex_unlock(&activityLock); }
+            if (error) {
+              NSMutableDictionary *failure = [@{
+                @"ok" : @NO,
+                @"actionId" : actionId,
+                @"error" : error,
+                @"inputPreemption" : activityPreemptionDiagnostic(request[@"plan"][@"activity"]),
+                @"posted" : @(postedAny)
+              } mutableCopy];
+              if (lastTargetDiagnostic || lastScrollDiagnostic)
+                failure[@"detail"] = lastTargetDiagnostic ?: lastScrollDiagnostic;
+              writeResult(failure);
+            } else {
+              NSMutableDictionary *success = [@{
+                @"ok" : @YES,
+                @"actionId" : actionId,
+                @"state" : @"input_posted_result_unconfirmed",
+                @"posted" : @(postedAny),
+                @"scrollFromY" :
+                        request[@"proof"][@"scrollTarget"][@"rect"][@"y"]
+                    ?: @0
+              } mutableCopy];
+              if (scrollAnchorRecovery) success[@"scrollAnchorRecovery"] = scrollAnchorRecovery;
+              writeResult(success);
+            }
+            lastScrollDiagnostic = nil;
+            scrollAnchorRecovery = nil;
+            lastTargetDiagnostic = nil;
+            NSDictionary *target = request[@"plan"][@"target"];
+            NSString *kind = [target[@"kind"] isEqual:@"scroll"] ? target[@"toward"][@"kind"] : target[@"kind"];
+            bool localReadRejection = !postedAny &&
+                [request[@"proof"][@"url"] hasPrefix:@"https://xyq.cbg.163.com/web/equip/"] &&
+                [@[@"inspect-item", @"detail-entry", @"detail-tab", @"detail-subtab", @"dismiss-detail-tooltip"]
+                    containsObject:kind ?: @""] &&
+                [@[@"native-detail-pointer-rest-unverified", @"native-page-ax-read-failed", @"native-hit-bounds-mismatch",
+                   @"native-target-semantic-mismatch", @"native-scroll-target-unverified"]
+                    containsObject:error ?: @""];
+            bool localListingScrollRejection = !postedAny &&
+                [target[@"kind"] isEqual:@"scroll"] && [kind isEqual:@"listing-detail"] &&
+                [error isEqual:@"native-scroll-target-unverified"] &&
+                isWebRoleList([NSURLComponents componentsWithString:request[@"proof"][@"url"]]);
+            if (error && !localReadRejection &&
+                !localListingScrollRejection &&
+                !canRecheckWebRefresh(target[@"kind"], error, postedAny))
+              invalidateActivityFor(request[@"plan"][@"activity"], error, true);
           } else
             writeResult(@{
               @"ok" : @NO,

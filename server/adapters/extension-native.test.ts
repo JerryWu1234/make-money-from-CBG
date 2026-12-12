@@ -112,6 +112,330 @@ function fixture() {
 }
 afterEach(() => vi.useRealTimers());
 describe("extension-native runtime fences and observation", () => {
+  it.each([
+    { reason: "target-changed", stillVisible: true },
+    { reason: "target-changed", stillVisible: false },
+    { reason: "occluded:target", stillVisible: true },
+    { reason: "occluded:target", stillVisible: false },
+    { reason: "unsupported:target-not-unique", stillVisible: true },
+    { reason: "unsupported:target-not-unique", stillVisible: false },
+  ])(
+    "revalidates a role avatar after $reason only while the original listing is visible ($stillVisible)",
+    async ({ reason, stillVisible }) => {
+      const f = fixture();
+      await f.bind();
+      const listing = {
+        ...f.base(),
+        url: "https://xyq.cbg.163.com/web/advance/search?search_type=overall_search_role",
+        authenticated: true,
+        listingCommitted: true,
+        webSearch: { stage: "results", hasNavButton: true, hasSubmitButton: true, resultCount: 1 },
+        listing: {
+          ...f.base().listing,
+          items: [
+            {
+              attrs: { data_serverid: "1", data_eid: "role", data_ordersn: "order" },
+              raw: { serverid: "1", eid: "role", game_ordersn: "order" },
+            },
+          ],
+        },
+      };
+      await f.receive("snapshot", listing);
+      const result = f.runtime
+        .query(
+          { kind: "listing-detail", serverId: "1", eid: "role" },
+          { kind: "detail", serverId: "1", eid: "role" },
+        )
+        .catch((error: unknown) => error);
+      const rejectedActions = [];
+      const ambiguousLocation = reason === "unsupported:target-not-unique";
+      for (let index = 0; index < (stillVisible ? 2 : 1); index++) {
+        const locate = await vi.waitFor(() => {
+          const action = f.writes.filter(({ command }) => command === "locate")[index];
+          expect(action).toBeDefined();
+          return action;
+        });
+        if (ambiguousLocation) {
+          if (!stillVisible)
+            await f.receive("snapshot", { ...listing, visible: false, revision: "hidden-list" });
+          await f.internals.receive({
+            kind: "input-result",
+            actionId: locate.plan.actionId,
+            ok: false,
+            posted: false,
+            error: reason,
+          });
+          continue;
+        }
+        await f.internals.receive({
+          kind: "input-result",
+          actionId: locate.plan.actionId,
+          ok: true,
+          posted: false,
+          location: { needsScroll: false, deltaY: 0 },
+        });
+        const execute = await vi.waitFor(() => {
+          const action = f.writes.filter(({ command }) => command === "execute")[index];
+          expect(action).toBeDefined();
+          return action;
+        });
+        if (!stillVisible)
+          await f.receive("snapshot", {
+            ...listing,
+            visible: false,
+            revision: "new-revision",
+            observedAt: new Date().toISOString(),
+          });
+        rejectedActions.push(execute.plan.actionId);
+        await f.internals.receive({
+          kind: "input-result",
+          actionId: execute.plan.actionId,
+          ok: false,
+          posted: false,
+          error: reason,
+        });
+      }
+      expect(await result).toMatchObject({
+        message: stillVisible
+          ? "角色头像两次定位均未稳定，已留待补采"
+          : "官网角色头像位置在校验期间变化",
+      });
+      const attempted = stillVisible ? 2 : 1;
+      const issued = ambiguousLocation ? 0 : attempted;
+      expect(f.writes.filter(({ command }) => command === "locate")).toHaveLength(attempted);
+      expect(f.writes.filter(({ command }) => command === "execute")).toHaveLength(issued);
+      expect(new Set(rejectedActions).size).toBe(issued);
+      const actionResult = f.db.prepare(
+        "SELECT result FROM access_bridge_commands WHERE action_id=?",
+      );
+      for (const actionId of rejectedActions)
+        expect(JSON.parse(String(actionResult.get(actionId)?.result))).toMatchObject({
+          state: "not_dispatched",
+        });
+      expect(f.risks).toHaveLength(0);
+      f.db.close();
+    },
+  );
+
+  it.each([
+    { reason: "native-scroll-target-unverified", movedIntoView: false, changedFilter: false },
+    { reason: "target-changed", movedIntoView: true, changedFilter: false },
+    { reason: "target-changed", movedIntoView: false, changedFilter: true },
+  ])(
+    "rechecks page 2's offscreen avatar after $reason only with the same filters ($changedFilter)",
+    async ({ reason, movedIntoView, changedFilter }) => {
+      const f = fixture();
+      await f.bind();
+      const list = {
+        ...f.base(),
+        url: "https://xyq.cbg.163.com/web/advance/search?search_type=overall_search_role&page=2",
+        authenticated: true,
+        listingCommitted: true,
+        webSearch: { stage: "results", hasNavButton: true, hasSubmitButton: true, resultCount: 1 },
+        listing: {
+          ...f.base().listing,
+          page: 2,
+          items: [
+            {
+              attrs: { data_serverid: "1", data_eid: "role", data_ordersn: "order" },
+              raw: { serverid: "1", eid: "role", game_ordersn: "order" },
+            },
+          ],
+        },
+      };
+      await f.receive("snapshot", list);
+      const action = f.runtime.query(
+        { kind: "listing-detail", serverId: "1", eid: "role" },
+        { kind: "detail", serverId: "1", eid: "role" },
+      );
+      const rejection = changedFilter
+        ? expect(action).rejects.toThrow("官网角色头像位置在校验期间变化")
+        : expect(action).rejects.toMatchObject({ name: "IncompleteDetailError" });
+      const expectedAttempts = changedFilter ? 1 : 2;
+      for (let index = 0; index < expectedAttempts; index++) {
+        const locate = await vi.waitFor(() => {
+          const message = f.writes.filter(({ command }) => command === "locate")[index];
+          expect(message).toBeDefined();
+          return message;
+        });
+        const needsScroll = index === 0 || !movedIntoView;
+        await f.internals.receive({
+          kind: "input-result",
+          actionId: locate.plan.actionId,
+          ok: true,
+          posted: false,
+          location: { needsScroll, deltaY: needsScroll ? -300 : 0 },
+        });
+        const scroll = await vi.waitFor(() => {
+          const message = f.writes.filter(({ command }) => command === "execute")[index];
+          expect(message?.plan.target).toMatchObject(
+            needsScroll
+              ? {
+                  kind: "scroll",
+                  toward: { kind: "listing-detail", eid: "role" },
+                }
+              : { kind: "listing-detail", eid: "role" },
+          );
+          return message;
+        });
+        if (changedFilter)
+          await f.receive("snapshot", {
+            ...list,
+            revision: "changed-filter",
+            webSearch: { ...list.webSearch, serverAges: ["2"] },
+          });
+        await f.internals.receive({
+          kind: "input-result",
+          actionId: scroll.plan.actionId,
+          ok: false,
+          posted: false,
+          error: reason,
+        });
+      }
+      await rejection;
+      expect(f.writes.filter(({ command }) => command === "execute")).toHaveLength(
+        expectedAttempts,
+      );
+      expect(f.runtime.status().stopped).toBe(changedFilter);
+      expect(f.risks).toHaveLength(0);
+      f.db.close();
+    },
+  );
+
+  it.each([true, false])(
+    "only rechecks a refresh button once when the original role list is still bound (%s)",
+    async (sameList) => {
+      const f = fixture();
+      await f.bind();
+      const listing = {
+        ...f.base(),
+        url: "https://xyq.cbg.163.com/web/advance/search?search_type=overall_search_role",
+        authenticated: true,
+        listingCommitted: true,
+        webSearch: { stage: "results", hasNavButton: true, hasSubmitButton: true, resultCount: 0 },
+      };
+      await f.receive("snapshot", listing);
+      const operation = f.runtime.query(
+        { kind: "refresh-list", url: listing.url },
+        { kind: "page", page: 1 },
+      );
+      const rejection = expect(operation).rejects.toThrow("native-query-semantic-mismatch");
+      const expectedAttempts = sameList ? 2 : 1;
+      for (let index = 0; index < expectedAttempts; index++) {
+        const locate = await vi.waitFor(() => {
+          const message = f.writes.filter(({ command }) => command === "locate")[index];
+          expect(message).toBeDefined();
+          return message;
+        });
+        await f.internals.receive({
+          kind: "input-result",
+          actionId: locate.plan.actionId,
+          ok: true,
+          posted: false,
+          location: { needsScroll: false, deltaY: 0 },
+        });
+        const execute = await vi.waitFor(() => {
+          const message = f.writes.filter(({ command }) => command === "execute")[index];
+          expect(message).toBeDefined();
+          return message;
+        });
+        if (!sameList)
+          await f.receive("snapshot", {
+            ...listing,
+            listing: { ...listing.listing, page: 2 },
+            revision: "different-results",
+          });
+        await f.internals.receive({
+          kind: "input-result",
+          actionId: execute.plan.actionId,
+          ok: false,
+          posted: false,
+          error: "native-query-semantic-mismatch",
+        });
+      }
+      await rejection;
+      const commands = f.writes.filter(({ command }) => command === "execute");
+      expect(commands).toHaveLength(expectedAttempts);
+      expect(new Set(commands.map(({ plan }) => plan.actionId)).size).toBe(expectedAttempts);
+      const stored = f.db.prepare("SELECT result FROM access_bridge_commands WHERE action_id=?");
+      for (const { plan } of commands)
+        expect(JSON.parse(String(stored.get(plan.actionId)?.result))).toMatchObject({
+          state: "not_dispatched",
+        });
+      expect(f.runtime.status().stopped).toBe(true);
+      expect(f.risks).toHaveLength(0);
+      f.db.close();
+    },
+  );
+
+  it("retains a queued role for retry if a fresh list no longer contains its avatar", async () => {
+    const f = fixture();
+    await f.bind();
+    await f.receive("snapshot", {
+      ...f.base(),
+      url: "https://xyq.cbg.163.com/web/advance/search?search_type=overall_search_role",
+      authenticated: true,
+      listingCommitted: true,
+      webSearch: { stage: "results", hasNavButton: true, hasSubmitButton: true, resultCount: 0 },
+    });
+    await expect(
+      f.runtime.query(
+        { kind: "listing-detail", serverId: "1", eid: "removed-after-refresh" },
+        { kind: "detail", serverId: "1", eid: "removed-after-refresh" },
+      ),
+    ).rejects.toMatchObject({ name: "IncompleteDetailError" });
+    expect(f.writes.some(({ command }) => command === "locate" || command === "execute")).toBe(
+      false,
+    );
+    expect(f.runtime.status().stopped).toBe(false);
+    f.db.close();
+  });
+
+  it.each([
+    { reason: "occluded:target", stopped: false },
+    { reason: "native-hit-bounds-mismatch", stopped: false },
+    { reason: "native-hit-other-application", stopped: true },
+  ])("handles $reason according to its scope", async ({ reason, stopped }) => {
+    const f = fixture();
+    await f.bind();
+    const url = "https://xyq.cbg.163.com/web/equip/1/fixture";
+    await f.receive("snapshot", {
+      ...f.base(),
+      url,
+      revision: "owned-detail",
+      listing: undefined,
+      productIdentity: { serverId: "1", eid: "fixture" },
+      detail: { url, tabs: [] },
+    });
+    const before = await f.runtime.snapshot();
+    const action = f.runtime.execute({
+      ...before.context,
+      actionId: "read-icon",
+      target: {
+        kind: "inspect-item",
+        index: 0,
+        name: "装备",
+        modelId: "1",
+        location: "RoleUsingEquips",
+      },
+      expected: { kind: "changed" },
+    });
+    const rejected = expect(action).rejects.toThrow(reason);
+    await vi.waitFor(() =>
+      expect(f.writes.some((entry) => entry.command === "execute")).toBe(true),
+    );
+    await f.internals.receive({
+      kind: "input-result",
+      actionId: "read-icon",
+      ok: false,
+      posted: false,
+      error: reason,
+    });
+    await rejected;
+    expect(f.runtime.status().stopped).toBe(stopped);
+    expect(f.risks).toHaveLength(0);
+    f.db.close();
+  });
   it("binding and idle hold no activity; a failed activity grant prevents any input", async () => {
     const f = fixture();
     await f.bind();
@@ -398,6 +722,284 @@ describe("extension-native runtime fences and observation", () => {
     expect(f.writes.some((write) => write.command === "execute")).toBe(false);
     f.db.close();
   });
+  it("clicks the already-selected first tab on the modern detail page", async () => {
+    const f = fixture();
+    await f.bind();
+    const url = "https://xyq.cbg.163.com/web/equip/1/fixture";
+    const before = {
+      ...f.base(),
+      url,
+      listing: undefined,
+      detail: {
+        url,
+        collectedAt: "now",
+        tabs: [{ name: "人物/修炼", text: "", fields: [], tables: [], elements: [], tooltips: [] }],
+        raw: {},
+      },
+    };
+    await f.receive("snapshot", before);
+    const action = f.runtime.execute({
+      ...(await f.runtime.snapshot()).context,
+      actionId: "first-tab-click",
+      target: { kind: "detail-tab", name: "人物/修炼" },
+      expected: { kind: "changed" },
+    });
+    const execute = await vi.waitFor(() => {
+      const command = f.writes.find((write) => write.command === "execute");
+      expect(command?.plan.target).toEqual({ kind: "detail-tab", name: "人物/修炼" });
+      return command;
+    });
+    await f.internals.receive({
+      kind: "input-result",
+      actionId: execute.plan.actionId,
+      ok: true,
+      posted: true,
+    });
+    await f.receive("snapshot", {
+      ...before,
+      observedAt: new Date().toISOString(),
+      revision: "observed-after-first-click",
+      actionContext: execute.plan,
+    });
+    expect((await action).context.actionId).toBe("first-tab-click");
+    expect(f.dispatches()).toBe(1);
+    f.db.close();
+  });
+  it("clears the observed item tooltip before locating the next modern detail tab", async () => {
+    const f = fixture();
+    await f.bind();
+    const url = "https://xyq.cbg.163.com/web/equip/1/fixture";
+    const snapshot = (name: string, tooltips: string[]) => ({
+      ...f.base(),
+      url,
+      listing: undefined,
+      detail: {
+        url,
+        collectedAt: "now",
+        tabs: [{ name, text: "", fields: [], tables: [], elements: [], tooltips }],
+        raw: {},
+      },
+    });
+    await f.receive("snapshot", snapshot("道具/法宝", ["香木镯"]));
+    const action = f.runtime.query(
+      { kind: "detail-tab", name: "召唤兽/孩子" },
+      { kind: "changed" },
+    );
+    for (const [index, kind] of ["dismiss-detail-tooltip", "detail-tab"].entries()) {
+      const locate = await vi.waitFor(() => {
+        const value = f.writes.filter(({ command }) => command === "locate")[index];
+        expect(value?.plan.target.kind).toBe(kind);
+        return value;
+      });
+      await f.internals.receive({
+        kind: "input-result",
+        actionId: locate.plan.actionId,
+        ok: true,
+        posted: false,
+        location: { needsScroll: false, deltaY: 0 },
+      });
+      const execute = await vi.waitFor(() => {
+        const value = f.writes.filter(({ command }) => command === "execute")[index];
+        expect(value?.plan.target.kind).toBe(kind);
+        return value;
+      });
+      await f.internals.receive({
+        kind: "input-result",
+        actionId: execute.plan.actionId,
+        ok: true,
+        posted: true,
+      });
+      await f.receive("snapshot", {
+        ...snapshot(index === 0 ? "道具/法宝" : "召唤兽/孩子", []),
+        revision: `after-${kind}`,
+        actionContext: execute.plan,
+      });
+    }
+    expect((await action).detail?.tabs[0]?.name).toBe("召唤兽/孩子");
+    f.db.close();
+  });
+  it.each([
+    { sameProduct: true, reason: "native-target-semantic-mismatch" },
+    { sameProduct: false, reason: "native-target-semantic-mismatch" },
+    { sameProduct: true, reason: "native-page-ax-read-failed" },
+    { sameProduct: false, reason: "native-page-ax-read-failed" },
+    { sameProduct: true, reason: "target-changed", change: "target-rect-changed" },
+    { sameProduct: false, reason: "target-changed", change: "target-rect-changed" },
+    { sameProduct: true, reason: "target-changed", change: "target-version-changed" },
+    { sameProduct: true, reason: "target-changed", change: "revalidate-failed:stale:node" },
+  ])(
+    "rechecks $reason at the same detail point only while the product remains bound ($sameProduct)",
+    async ({ sameProduct, reason, change }) => {
+      const f = fixture();
+      await f.bind();
+      const detail = {
+        ...f.base(),
+        url: "https://xyq.cbg.163.com/web/equip/1/fixture",
+        listing: undefined,
+        productIdentity: { serverId: "1", eid: "fixture" },
+        productRevision: "stable-role-content",
+        detail: { url: "https://xyq.cbg.163.com/web/equip/1/fixture", tabs: [] },
+      };
+      await f.receive("snapshot", detail);
+      const target =
+        reason === "native-page-ax-read-failed"
+          ? ({ kind: "detail-tab", name: "玩家之家" } as const)
+          : ({ kind: "detail-entry", section: "child", name: "孩子1", index: 0 } as const);
+      const rejected = f.runtime
+        .query(target, { kind: "changed" })
+        .catch((error: unknown) => error);
+      const attempts = sameProduct && (!change || change === "target-rect-changed") ? 2 : 1;
+      for (let index = 0; index < attempts; index++) {
+        const locate = await vi.waitFor(() => {
+          const value = f.writes.filter(({ command }) => command === "locate")[index];
+          expect(value?.plan.target).toEqual(target);
+          return value;
+        });
+        await f.internals.receive({
+          kind: "input-result",
+          actionId: locate.plan.actionId,
+          ok: true,
+          posted: false,
+          location: { needsScroll: false, deltaY: 0 },
+        });
+        const execute = await vi.waitFor(() => {
+          const value = f.writes.filter(({ command }) => command === "execute")[index];
+          expect(value?.plan.target).toEqual(target);
+          return value;
+        });
+        if (!sameProduct)
+          await f.receive("snapshot", {
+            ...detail,
+            productIdentity: { serverId: "1", eid: "changed" },
+          });
+        await f.internals.receive({
+          kind: "input-result",
+          actionId: execute.plan.actionId,
+          ok: false,
+          posted: false,
+          error: reason,
+          detail: change,
+        });
+        if (change)
+          await vi.waitFor(() => {
+            const row = f.db
+              .prepare("SELECT result FROM access_bridge_commands WHERE action_id=?")
+              .get(execute.plan.actionId);
+            expect(JSON.parse(String(row?.result))).toMatchObject({
+              state: "not_dispatched",
+              error: reason,
+              detail: change,
+            });
+          });
+      }
+      expect(await rejected).toMatchObject({
+        message: expect.stringContaining(change || reason),
+      });
+      expect(f.writes.filter(({ command }) => command === "execute")).toHaveLength(attempts);
+      f.db.close();
+    },
+  );
+  it.each(["settled", "still-hidden", "role-changed", "pet-changed", "unknown-dispatch"])(
+    "rechecks an invalid pet portrait rectangle only before input on the same detail (%s)",
+    async (mode) => {
+      const f = fixture();
+      await f.bind();
+      const url = "https://xyq.cbg.163.com/web/equip/1/fixture";
+      const target = { kind: "detail-entry", section: "pet", name: "召唤兽1", index: 0 } as const;
+      const detail = {
+        ...f.base(),
+        url,
+        listing: undefined,
+        authenticated: true,
+        productIdentity: { serverId: "1", eid: "fixture" },
+        productRevision: "stable-role-content",
+        controls: { selectedPet: 0, pets: [{ name: target.name, index: 0 }] },
+        detail: { url, tabs: [{ name: "召唤兽/孩子", tooltips: [] }] },
+      };
+      await f.receive("snapshot", detail);
+      const result = f.runtime.query(target, { kind: "changed" }).catch((error: unknown) => error);
+      const reason = "unsupported:target-size-or-horizontal-position";
+      const attempts = mode === "settled" || mode === "still-hidden" ? 2 : 1;
+      for (let index = 0; index < attempts; index++) {
+        const locate = await vi.waitFor(() => {
+          const value = f.writes.filter(({ command }) => command === "locate")[index];
+          expect(value?.plan.target).toEqual(target);
+          return value;
+        });
+        if (mode === "role-changed")
+          await f.receive("snapshot", { ...detail, productRevision: "different-role-content" });
+        if (mode === "pet-changed")
+          await f.receive("snapshot", {
+            ...detail,
+            controls: { ...detail.controls, selectedPet: 1 },
+          });
+        const settled = mode === "settled" && index === 1;
+        await f.internals.receive({
+          kind: "input-result",
+          actionId: locate.plan.actionId,
+          ok: settled,
+          posted: mode === "unknown-dispatch" ? undefined : false,
+          ...(settled ? { location: { needsScroll: false, deltaY: 0 } } : { error: reason }),
+        });
+      }
+      if (mode === "settled") expect(await result).toMatchObject({ controls: { selectedPet: 0 } });
+      else expect(await result).toMatchObject({ message: expect.stringContaining(reason) });
+      expect(f.writes.filter(({ command }) => command === "locate")).toHaveLength(attempts);
+      expect(f.dispatches()).toBe(0);
+      f.db.close();
+    },
+  );
+  it("observes an unnamed pet accessory hover without assuming a tooltip exists", async () => {
+    vi.useFakeTimers();
+    const f = fixture();
+    await f.bind();
+    const url = "https://xyq.cbg.163.com/web/equip/1/fixture";
+    const selectedPet = {
+      ...f.base(),
+      url,
+      listing: undefined,
+      productIdentity: { serverId: "1", eid: "fixture" },
+      productRevision: "fixture-product",
+      controls: { selectedPet: 0 },
+      detail: { url, tabs: [] },
+    };
+    await f.receive("snapshot", selectedPet);
+    const plan: ActionPlan = {
+      ...(await f.runtime.snapshot()).context,
+      actionId: "pet-accessory-hover",
+      target: {
+        kind: "inspect-item",
+        index: 0,
+        name: "",
+        modelId: "99901",
+        location: "RolePetShipin",
+      },
+      expected: { kind: "changed" },
+    };
+    const operation = f.runtime.execute(plan);
+    await vi.advanceTimersByTimeAsync(1);
+    await f.internals.receive({
+      kind: "input-result",
+      actionId: plan.actionId,
+      ok: true,
+      posted: true,
+    });
+    await vi.advanceTimersByTimeAsync(1501);
+    await f.receive("snapshot", {
+      ...selectedPet,
+      observedAt: new Date().toISOString(),
+      revision: "after-verified-hover",
+      targetObservation: {
+        actionId: plan.actionId,
+        rect: { x: 5, y: 10, width: 30, height: 30 },
+      },
+      actionContext: plan,
+    });
+    await expect(operation).resolves.toMatchObject({ detail: { tabs: [] } });
+    expect(f.risks).toHaveLength(0);
+    f.db.close();
+  });
+
   it("handshakes a fresh recovery binding and never relabels queued pre-recovery evidence", async () => {
     const f = fixture();
     await f.bind();
@@ -449,7 +1051,7 @@ describe("extension-native runtime fences and observation", () => {
       ok: true,
       permissions: { accessibility: false },
     });
-    await expect(f.runtime.prepareManualRecovery()).rejects.toThrow("原生权限");
+    await expect(f.runtime.prepareManualRecovery()).rejects.toThrow("辅助功能权限");
     expect(f.runtime.status().stopped).toBe(true);
     expect(f.runtime.status().recoveringStopEpoch).toBeUndefined();
     expect(f.writes.some((value) => value.kind === "resume" && value.context?.recoveryEpoch)).toBe(
@@ -686,4 +1288,62 @@ describe("extension-native runtime fences and observation", () => {
       f.db.close();
     },
   );
+  it("keeps the input session when Chrome repeats the binding of an owned detail document", async () => {
+    const f = fixture();
+    await f.bind();
+    const { context } = await f.runtime.snapshot();
+    f.internals.activePlan = {
+      ...context,
+      actionId: "open-detail",
+      target: { kind: "listing-detail", serverId: "39", eid: "fixture" },
+    };
+    const child = {
+      pageId: "detail-1",
+      pageGeneration: 1,
+      tabId: 2,
+      windowId: 1,
+      bindingEpoch: "owned-click",
+    };
+    await f.receive("status", { ...child, navigated: true, actionId: "open-detail" });
+    const resumeRequests = f.writes.filter((write) => write.kind === "resume").length;
+    await f.receive("status", { ...child, bound: true, bindingEpoch: "duplicate-bind" });
+    expect(f.internals.currentBinding.bindingEpoch).toBe("owned-click");
+    expect(f.internals.sessionEpoch).toBe(context.browserSessionEpoch);
+    expect(f.writes.filter((write) => write.kind === "resume")).toHaveLength(resumeRequests);
+    await f.receive("status", {
+      ...child,
+      bound: true,
+      pageId: "detail-2",
+      bindingEpoch: "new-document",
+    });
+    expect(f.internals.currentBinding.bindingEpoch).toBe("new-document");
+    expect(f.internals.sessionEpoch).not.toBe(context.browserSessionEpoch);
+    f.db.close();
+  });
+  it("immediately clears stale binding and snapshot when bound-tab-closed arrives", async () => {
+    const f = fixture();
+    await f.receive("status", {
+      bound: true,
+      pageId: "page-1",
+      pageGeneration: 1,
+      tabId: 1,
+      windowId: 1,
+      bindingEpoch: "binding-1",
+    });
+    await f.receive("snapshot", f.base());
+    expect((await f.runtime.snapshot()).url).toContain("xyq.cbg.163.com");
+    await f.receive("status", {
+      stopped: true,
+      reason: "bound-tab-closed",
+      pageId: "page-1",
+      pageGeneration: 1,
+      tabId: 1,
+      windowId: 1,
+      bindingEpoch: "binding-1",
+    });
+    expect(f.runtime.status()).toMatchObject({ stopped: true, reason: "bound-tab-closed" });
+    await expect(f.runtime.snapshot()).rejects.toThrow("缺失");
+    await expect(f.runtime.focusBoundPage()).rejects.toThrow("尚未自动绑定");
+    f.db.close();
+  });
 });

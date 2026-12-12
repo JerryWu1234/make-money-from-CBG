@@ -263,6 +263,8 @@ async function fixture() {
   return {
     store,
     governor,
+    owner,
+    crawlLease,
     adapter,
     plans,
     wrapped,
@@ -290,6 +292,7 @@ it("a real refresh query/execute follows its locally confirmed new document with
     pageGeneration: 1,
     queryId: plan.queryId,
     actionId: plan.actionId,
+    sourceKind: "extension-native-crawl",
     crawlLease: earlier.crawlLease,
   });
   expect(proof.queryId).not.toBe(earlier.queryId);
@@ -331,11 +334,84 @@ it("an owned child detail returns through its verified parent before a fresh lis
         .prepare("SELECT result,accepted FROM query_health_results WHERE query_id=?")
         .get(plan.queryId),
     ).toEqual({ result: "data", accepted: 1 });
+  for (const plan of x.plans) {
+    const permit = x.store.db
+      .prepare(
+        "SELECT json_extract(context_json,'$.sourceKind') AS source FROM access_permits WHERE json_extract(context_json,'$.actionId')=?",
+      )
+      .get(plan.actionId);
+    expect(permit?.source).toBe("extension-native-crawl");
+  }
   expect(x.wrapped.context()).toMatchObject({
     queryId: x.plans[2].queryId,
     pageId: "after-document",
+    sourceKind: "extension-native-crawl",
   });
   expect(() => x.governor.withProgress(x.wrapped.context()!, () => {})).not.toThrow();
+});
+
+it("uses the verified return snapshot when a later observation arrives before query acceptance", async () => {
+  const x = await fixture();
+  await x.wrapped.source.prepare();
+  await x.openDetail();
+  x.changeSnapshot((snapshot) => {
+    if (
+      x.plans.at(-1)?.target.kind === "return-to-list" &&
+      snapshot.context.pageId === "before-document"
+    )
+      snapshot.revision = "later-parent-observation";
+  });
+  await expect(x.refresh()).resolves.toMatchObject({ page: 1 });
+  expect(x.plans.map((plan) => plan.target.kind)).toEqual([
+    "listing-detail",
+    "return-to-list",
+    "refresh-list",
+  ]);
+  const returned = x.plans[1];
+  expect(
+    x.store.db
+      .prepare("SELECT accepted FROM query_health_results WHERE query_id=?")
+      .get(returned.queryId),
+  ).toEqual({ accepted: 1 });
+});
+
+it("binds the avatar action to the currently observed list document before capture", async () => {
+  const x = await fixture();
+  const before = await x.adapter.snapshot();
+  const item = before.listing!.items[0];
+  const current = {
+    ...before,
+    context: { ...before.context, pageId: "current-list-document", pageGeneration: 2 },
+  };
+  const signal = new AbortController().signal;
+  const raw = x.adapter.createCrawlSource(signal);
+  const capture = vi.fn(async () => {
+    const plan: ActionPlan = {
+      ...current.context,
+      actionId: "opening-test",
+      target: { kind: "listing-detail", serverId: item.serverId, eid: item.eid },
+      expected: { kind: "detail", serverId: item.serverId, eid: item.eid },
+    };
+    expect(nativeWorkflowScope()?.context(plan)).toMatchObject({
+      pageId: current.context.pageId,
+      pageGeneration: current.context.pageGeneration,
+      sourceKind: "extension-native-crawl",
+      crawlLease: x.crawlLease,
+    });
+    throw new Error("fixture stopped before browser input");
+  });
+  vi.spyOn(x.adapter, "createCrawlSource").mockReturnValueOnce({ ...raw, detail: capture });
+  const rebound = bindNativeCrawlSource(
+    x.adapter,
+    x.governor,
+    x.owner,
+    signal,
+    x.crawlLease,
+    before,
+  );
+  vi.spyOn(x.adapter, "snapshot").mockResolvedValue(current);
+  await expect(rebound.source.detail(item)).rejects.toThrow("fixture stopped before browser input");
+  expect(capture).toHaveBeenCalledOnce();
 });
 
 it.each([

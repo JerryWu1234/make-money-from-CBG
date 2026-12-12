@@ -198,6 +198,32 @@ it("accepts the independent complete baseline through actual readiness checks", 
     expect(contentEvidence(detail, name)).toMatchObject({ state: "observed" });
 });
 
+it("requires the actual clothing count and residence fields from the current detail tabs", () => {
+  const detail = complete();
+  const clothes = detail.tabs.find((snapshot) => snapshot.name === "锦衣/外观")!;
+  const home = detail.tabs.find((snapshot) => snapshot.name === "玩家之家")!;
+  clothes.contentText = "锦衣道具栏\n仙玉: 290\n锦衣总数：18\n限量\n无敌狼狼";
+  home.contentText = "房屋信息\n婚否：\n否\n居住房屋：\n普通\n是否产权所有人：\n是";
+  expect(captureIssues(refreshEvidence(detail), true, true, listing)).toEqual([]);
+  clothes.contentText = "锦衣道具栏\n锦衣总数：";
+  home.contentText = "房屋信息\n居住房屋：\n是否产权所有人：\n是";
+  refreshEvidence(detail);
+  expect(contentEvidence(detail, clothes.name)).toMatchObject({ state: "unknown" });
+  expect(contentEvidence(detail, home.name)).toMatchObject({ state: "unknown" });
+});
+
+it("checks the modern empty mounts panel against the parser's own zero mount count", () => {
+  const detail = complete();
+  const mounts = detail.tabs.find((snapshot) => snapshot.name === "坐骑")!;
+  mounts.fields = [];
+  mounts.contentText = "无\n携带玄灵珠\n无\n限量祥瑞\n无\n普通祥瑞\n无";
+  expect(contentEvidence(refreshEvidence(detail), mounts.name)).toMatchObject({ state: "unknown" });
+  detail.valuation = source({});
+  expect(contentEvidence(refreshEvidence(detail), mounts.name)).toMatchObject({
+    state: "explicit-empty",
+  });
+});
+
 const invalidRoleNumbers: unknown[] = [undefined, null, "0", true, -1, NaN, Infinity];
 it.each(ROLE_NUMERIC_FIELDS.flatMap((field) => invalidRoleNumbers.map((raw) => ({ field, raw }))))(
   "marks missing/invalid $field.path=$raw unknown and prevents a complete save",
@@ -494,6 +520,20 @@ it("revalidates a stored v10 archive before it can be reused as complete", () =>
   }
 });
 
+it.each([
+  ["房契：\n12345678号民宅 规格01003 宜家宜室 庭园规模初级", "observed"],
+  ["房契：\n", "unknown"],
+])("checks the housing deed for the home panel without the owner label", (deed, state) => {
+  const detail = complete();
+  const home = detail.tabs.find((entry) => entry.name === "玩家之家")!;
+  home.contentText = `房屋信息\n居住房屋：\n普通\n庭院等级：\n初级\n${deed}\n家具\n家具总数：0`;
+  home.text = home.contentText;
+  refreshEvidence(detail);
+  expect(contentEvidence(detail, home.name)).toMatchObject({ state });
+  const issue = "「玩家之家」正文或明确无资产证据未完整读取，需补采";
+  expect(captureIssues(detail, true, true, listing).includes(issue)).toBe(state === "unknown");
+});
+
 for (const name of ["坐骑", "锦衣/外观", "玩家之家"]) {
   it.each([undefined, "", " \n\t "])(
     `blocks ${name} when loaded content is missing or blank despite retained navigation: %j`,
@@ -538,6 +578,7 @@ it.each([
 it.each([
   ["锦衣/外观", "无锦衣\n无祥瑞"],
   ["玩家之家", "无房屋\n无庭院"],
+  ["玩家之家", "房屋信息\n居住房屋：\n无\n庭院等级：\n无\n房契：\n无\n家具总数：0"],
   ["坐骑", "无坐骑"],
 ])(
   "accepts explicit absence in %s without treating missing content as zero",

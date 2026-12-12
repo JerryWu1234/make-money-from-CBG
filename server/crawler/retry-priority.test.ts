@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from "vite-plus/test";
+import { onRecommendationChange } from "../analysis/recommendation-events";
 import { CrawlStore } from "./store";
 import { crawl } from "./runner";
 import { CAPTURE_VERSION } from "./compact";
@@ -71,6 +72,42 @@ const source = (rows: Listing[] = []): CrawlSource => {
     detail: vi.fn(async (row) => detail(row)),
   };
 };
+it("新版列表刷新保留已打开的详情地址，只有商品信息变化才通知推荐榜", async () => {
+  const db = memory();
+  const row = { ...item(1), url: "" };
+  const opened = { ...detail(row), url: "https://xyq.cbg.163.com/web/equip/1/fixture" };
+  db.observe(row);
+  expect(db.save(row, opened)).toBe(true);
+  const changed = vi.fn();
+  onRecommendationChange(db.db, changed);
+  expect(db.observe(row)).toBe(true);
+  await Promise.resolve();
+  expect(db.detail(row.key)).toMatchObject({ listing: { url: opened.url } });
+  expect(changed).not.toHaveBeenCalled();
+  db.observe({ ...row, price: "200" });
+  await Promise.resolve();
+  expect(changed).toHaveBeenCalledExactlyOnceWith([row.key]);
+  expect(db.detail(row.key)).toMatchObject({ listing: { url: opened.url, price: "200" } });
+  db.observe({
+    ...row,
+    ordersn: "relisted",
+    sellingTime: new Date(fixtureNow + 1000).toISOString(),
+  });
+  expect(db.detail(row.key)).toMatchObject({ listing: { url: "" }, status: "pending" });
+});
+
+it("leaves saved roles pending when their avatars are absent from the current list", async () => {
+  const db = memory();
+  const listed = item(1);
+  const absent = item(2);
+  db.observe(listed);
+  db.observe(absent);
+  const src = source([listed]);
+  src.detailFromCurrentList = true;
+  await crawl(src, db, new AbortController().signal, vi.fn(), { backfillOnly: true });
+  expect(src.detail).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ key: listed.key }));
+  expect(db.detail(absent.key)).toMatchObject({ status: "pending" });
+});
 async function flush() {
   for (let index = 0; index < 120; index++) await Promise.resolve();
 }

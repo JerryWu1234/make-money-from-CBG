@@ -5,10 +5,12 @@ const checked = new WeakSet<Error>();
 function loginAddress(address: string) {
   try {
     const url = new URL(address);
-    return (
-      url.origin === "https://xyq.cbg.163.com" &&
-      /^\/(?:cgi-bin\/)?(?:show_login|login)(?:\.py)?\/?$/.test(url.pathname)
-    );
+    if (url.origin !== "https://xyq.cbg.163.com") return false;
+    if (/^\/(?:cgi-bin\/)?(?:show_login|login)(?:\.py)?\/?$/.test(url.pathname)) return true;
+    // The new homepage can wrap the legacy login path in owurl before rendering a form.
+    if (!/^\/web\/?$/.test(url.pathname)) return false;
+    const paths = url.searchParams.getAll("owurl");
+    return paths.length === 1 && /^\/cgi-bin\/(?:show_login|login)\.py\??$/.test(paths[0]);
   } catch {
     return false;
   }
