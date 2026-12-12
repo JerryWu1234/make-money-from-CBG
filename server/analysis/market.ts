@@ -35,6 +35,38 @@ function rows(html: string) {
     ),
   }));
 }
+const pricePerThirtyMillion = (page: string) => /每3000万两|\\u6bcf3000\\u4e07\\u4e24/.test(page);
+const newerMarkets = [
+  { age: "three", suffix: "/2", label: "3年内" },
+  { age: "one", suffix: "/1", label: "1年内" },
+] as const;
+
+async function newerMarketServers(
+  request: (url: string) => Promise<string>,
+  directory: string,
+  market: (typeof newerMarkets)[number],
+  fetchedAt: string,
+) {
+  const { suffix, label, age } = market;
+  const [hot, gold] = await Promise.all([
+    request(MARKET_URL + "/hot" + suffix),
+    request(MARKET_URL + "/mhb" + suffix),
+  ]);
+  // A 200 response may be the default, three-years-and-older leaderboard.
+  const heading = (html: string) => text(html.match(/<h4\b[^>]*>([\s\S]*?)<\/h4>/i)?.[1] || "");
+  if (
+    !heading(hot).startsWith(`梦幻西游${label}服务器热度排行`) ||
+    !heading(gold).startsWith(`梦幻西游${label}服务器金价排行`)
+  )
+    throw new Error(label + "行情榜单与服龄不符");
+  const servers = parseMarketPages(directory, hot, gold, age, suffix, fetchedAt);
+  const unitSource = MARKET_URL + "/mhb/info/" + servers[0].serverId;
+  if (!pricePerThirtyMillion(await request(unitSource)))
+    throw new Error(label + "金价报价单位未能确认");
+  for (const server of servers)
+    if (!server.sources.includes(unitSource)) server.sources.push(unitSource);
+  return servers;
+}
 export function parseMarketPages(
   directory: string,
   hot: string,
@@ -148,8 +180,7 @@ export async function refreshMarket(
       request(MARKET_URL + "/hot"),
       request(MARKET_URL + "/mhb"),
     ]);
-    if (!/每3000万两|\\u6bcf3000\\u4e07\\u4e24/.test(pages[1]))
-      throw new Error("金价报价单位未能确认，保留原有参数");
+    if (!pricePerThirtyMillion(pages[1])) throw new Error("金价报价单位未能确认，保留原有参数");
     const fetchedAt = new Date().toISOString();
     const hotNames = new Set(
       rows(pages[2])
@@ -168,6 +199,17 @@ export async function refreshMarket(
       }
     }
     const servers = parseMarketPages(pages[0], pages[2], pages[3], "older", "", fetchedAt, travel);
+    // Only follow the provider's advertised age tabs. Fetch fixed URLs, never page-supplied URLs.
+    const supplements = await Promise.allSettled(
+      newerMarkets
+        .filter(
+          ({ suffix }) => pages[2].includes("/hot" + suffix) && pages[3].includes("/mhb" + suffix),
+        )
+        .map((market) => newerMarketServers(request, pages[0], market, fetchedAt)),
+    );
+    // A missing age group must not suppress verified prices from the other groups.
+    for (const result of supplements)
+      if (result.status === "fulfilled") servers.push(...result.value);
     if (new Set(servers.map((server) => server.serverId)).size !== servers.length)
       throw new Error("行情区服年代存在冲突");
     db.exec(

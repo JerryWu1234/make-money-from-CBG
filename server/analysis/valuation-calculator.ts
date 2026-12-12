@@ -261,9 +261,12 @@ export function calculateValuation(
     suggestions: [],
     extracted_facts: supplements,
   };
+  // CBG also stores the short name without the area. The official server directory
+  // identifies 时光-花样年华 as 45. Do not exclude a namesake in another area.
+  const serverName = record.listing.serverName?.trim() || "";
   if (
-    (record.listing.serverName || "").includes("时光") &&
-    (record.listing.serverName || "").includes("花样年华")
+    (serverName.includes("时光") && serverName.includes("花样年华")) ||
+    (record.listing.serverId === "45" && serverName === "花样年华")
   )
     return { ...empty, decision: "OUT_OF_SCOPE", reason: "时光-花样年华不适用本估值模型。" };
   if (!profile.calculationCompatible)

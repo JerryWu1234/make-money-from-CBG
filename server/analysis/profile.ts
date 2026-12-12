@@ -62,7 +62,9 @@ export function normalizeSettings(input: unknown): ValuationSettings {
   const b = number("b", Number.MIN_VALUE, 1),
     a = number("a", Number.MIN_VALUE, 1);
   if (a !== null && (b === null || a > b)) throw new Error("理想买入系数需满足 0 < a ≤ b");
-  if (value.servers !== undefined && (!Array.isArray(value.servers) || value.servers.length > 200))
+  // The combined age-group leaderboards cover over 200 servers. Keep the original
+  // cap on manual entries while allowing a complete set of automatic quotes.
+  if (value.servers !== undefined && (!Array.isArray(value.servers) || value.servers.length > 500))
     throw new Error("区服参数格式错误");
   const servers = ((value.servers || []) as unknown[])
     .map((entry): ValuationSettings["servers"][number] => {
@@ -95,6 +97,8 @@ export function normalizeSettings(input: unknown): ValuationSettings {
       };
     })
     .sort((left, right) => left.serverId.localeCompare(right.serverId));
+  if (servers.filter((row) => row.source !== "auto").length > 200)
+    throw new Error("区服参数格式错误");
   if (new Set(servers.map((row) => row.serverId)).size !== servers.length)
     throw new Error("同一服务器只能配置一次");
   const baseline = value.equipmentBaselinePrices ?? DEFAULT_EQUIPMENT_BASELINE_PRICES;

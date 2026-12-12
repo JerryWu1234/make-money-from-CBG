@@ -51,6 +51,24 @@ const profile = () =>
     false,
   );
 describe("裸号估值的复算与可追溯输入", () => {
+  it("时光-花样年华只存简称时用官方服号核对适用范围，不误排同名服", () => {
+    const record = completeRecord();
+    record.listing.serverId = "45";
+    record.listing.serverName = "花样年华";
+    expect(calculateValuation(record, profile())).toMatchObject({
+      decision: "OUT_OF_SCOPE",
+      bare_role_value: null,
+      missing_fields: [],
+      pending_rules: [],
+    });
+    record.listing.serverId = "145";
+    expect(calculateValuation(record, profile()).decision).not.toBe("OUT_OF_SCOPE");
+    record.listing.serverName = "时光-花样年华";
+    expect(calculateValuation(record, profile()).decision).toBe("OUT_OF_SCOPE");
+    record.listing.serverId = "45";
+    record.listing.serverName = "其他服务器";
+    expect(calculateValuation(record, profile()).decision).not.toBe("OUT_OF_SCOPE");
+  });
   it("挂牌差额有明确方向，比例以挂牌为分母，等价与缺价格单独处理", () => {
     expect(compareListingPrice(1500, 1000)).toMatchObject({
       comparison_mode: "listing-only",

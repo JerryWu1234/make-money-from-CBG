@@ -36,13 +36,16 @@ function setup(keys = ["a", "b"]) {
   return { crawl, store, runner, analyze, connect, reply };
 }
 
-it("一次429统一冷却，不中断其他有效请求，也不立即同时重发", async () => {
+it.each([
+  "exceeded retry limit, last status: 429 Too Many Requests",
+  "Selected model is at capacity. Please try a different model.",
+])("统一冷却，不中断其他有效请求，也不立即同时重发：%s", async (message) => {
   vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
   const x = setup();
   let release!: () => void;
   const aborted = vi.fn();
   x.analyze
-    .mockRejectedValueOnce(new Error("exceeded retry limit, last status: 429 Too Many Requests"))
+    .mockRejectedValueOnce(new Error(message))
     .mockImplementationOnce(async (prompt, _schema, signal) => {
       signal.addEventListener("abort", aborted, { once: true });
       await new Promise<void>((resolve) => {
@@ -65,6 +68,22 @@ it("一次429统一冷却，不中断其他有效请求，也不立即同时重�
   expect(x.store.run(id)).toMatchObject({ status: "completed", completed: 2, failed: 0 });
   expect(x.analyze).toHaveBeenCalledTimes(3);
   expect(aborted).not.toHaveBeenCalled();
+});
+
+it("持续模型满载时有界重试，保留待办，不误报 HTTP 状态或切换模型", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  const x = setup(["a"]);
+  x.analyze.mockRejectedValue(
+    new Error("Selected model is at capacity. Please try a different model."),
+  );
+  const id = await x.runner.start("codex", false, undefined, false, undefined, 1, undefined, 1);
+  await vi.advanceTimersByTimeAsync(120_000);
+  await x.runner.settled();
+  expect(x.analyze).toHaveBeenCalledTimes(3);
+  expect(x.connect).toHaveBeenCalledOnce();
+  expect(x.store.run(id)).toMatchObject({ status: "paused", queued: 1, failed: 0, completed: 0 });
+  expect(x.store.run(id)?.error).toContain("满载");
+  expect(x.store.run(id)?.error).not.toContain("429");
 });
 
 it("持续429有界重试后明确暂停，保留队列与原始错误", async () => {

@@ -6,6 +6,7 @@ import {
   marketServers,
   parseMarketPages,
   refreshMarket,
+  MARKET_URL,
   SERVER_DIRECTORY_URL,
 } from "./market";
 import { createProfile, DEFAULT_SETTINGS, loadProfile, PROMPT_FILE } from "./profile";
@@ -18,6 +19,92 @@ const heat =
 const gold =
   '<table><tr><td>#1</td><td><a href="/mhb/info/173">北京1区-逍遥城</a></td><td>3年外</td><td>￥210.00</td></tr><tr><td>#2</td><td><a href="/mhb/info/132">北京1区-西栅老街</a></td><td>3年外</td><td>218.29</td></tr></table>';
 const parsed = () => parseMarketPages(directory, heat, gold, "older", "", new Date().toISOString());
+function ageMarkets() {
+  const pages = new Map([
+    [
+      SERVER_DIRECTORY_URL,
+      'var server_data = {"1":[["A",""],[[132,"Old"],[982,"New"],[1041,"One"]]]};',
+    ],
+    ["/mhb/info/132", "每3000万两"],
+    ["/mhb/info/982", "\\u6bcf3000\\u4e07\\u4e24"],
+    ["/mhb/info/1041", "每3000万两"],
+  ]);
+  for (const [suffix, label, name, id, rank] of [
+    ["", "3年外", "Old", 132, 8],
+    ["/2", "3年内", "New", 982, 4],
+    ["/1", "1年内", "One", 1041, 12],
+  ] as const) {
+    pages.set(
+      "/hot" + suffix,
+      `<h4>梦幻西游${label}服务器热度排行（本周）</h4><a href="/hot/1">一年内</a><a href="/hot/2">三年内</a>
+      <tr><th>#${rank}</th><td>A-${name}</td></tr>`,
+    );
+    pages.set(
+      "/mhb" + suffix,
+      `<h4>梦幻西游${label}服务器金价排行</h4><a href="/mhb/1">一年内</a><a href="/mhb/2">三年内</a>
+      <tr><th>#1</th><td><a href="/mhb/info/${id}">A-${name}</a></td><td>平转</td><td>¥${200 + rank}</td></tr>`,
+    );
+  }
+  const fetcher = (async (input) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const page = pages.get(url.replace(MARKET_URL, ""));
+    return new Response(page, { status: page ? 200 : 503 });
+  }) as typeof fetch;
+  return { pages, fetcher };
+}
+
+describe("按服龄读取独立的热度、金价及报价单位", () => {
+  it("合并超过 200 个区服的行情时仅对手动条目沿用原上限", () => {
+    const sample = parsed()[0];
+    const servers = Array.from({ length: 213 }, (_, i) => ({ ...sample, serverId: String(i + 1) }));
+    const profile = createProfile("多服龄", { ...DEFAULT_SETTINGS, servers });
+    expect(profile.settings.servers).toHaveLength(213);
+    expect(() =>
+      createProfile("手动", {
+        ...DEFAULT_SETTINGS,
+        servers: servers.map((row) => ({ ...row, source: "manual" })),
+      }),
+    ).toThrow("区服参数格式错误");
+  });
+  it("相同排名的金价行按各自热度榜与官方 ID 匹配", async () => {
+    const db = new DatabaseSync(":memory:");
+    try {
+      const servers = await refreshMarket(db, true, ageMarkets().fetcher);
+      expect(servers).toMatchObject([
+        { serverId: "132", age: "older", rank: 8, goldPrice: 208 },
+        { serverId: "982", age: "three", rank: 4, goldPrice: 204 },
+        { serverId: "1041", age: "one", rank: 12, goldPrice: 212 },
+      ]);
+      expect(servers[1].sources).toContain(MARKET_URL + "/hot/2");
+      expect(servers[2].sources).toContain(MARKET_URL + "/mhb/1");
+      expect(marketServers(db)).toEqual(servers);
+    } finally {
+      db.close();
+    }
+  });
+  it.each(["wrong-hot", "wrong-gold", "wrong-unit", "missing", "wrong-id"])(
+    "三年内榜单异常时保留其他服龄的有效结果 %s",
+    async (problem) => {
+      const { pages, fetcher } = ageMarkets();
+      if (problem === "wrong-hot")
+        pages.set("/hot/2", pages.get("/hot/2")!.replace("3年内", "1年内"));
+      if (problem === "wrong-gold")
+        pages.set("/mhb/2", pages.get("/mhb/2")!.replace("3年内", "3年外"));
+      if (problem === "wrong-unit") pages.set("/mhb/info/982", "每100万两");
+      if (problem === "missing") pages.delete("/hot/2");
+      if (problem === "wrong-id") pages.set("/mhb/2", pages.get("/mhb/2")!.replace("/982", "/132"));
+      const db = new DatabaseSync(":memory:");
+      try {
+        expect((await refreshMarket(db, true, fetcher)).map((server) => server.serverId)).toEqual([
+          "132",
+          "1041",
+        ]);
+      } finally {
+        db.close();
+      }
+    },
+  );
+});
 describe("全服行情自动匹配", () => {
   it("冻结批次的自动行情也有24小时时效，刷新全局缓存不改变旧批次", () => {
     const profile = { ...createProfile("行情时效"), marketSources: parsed() };
