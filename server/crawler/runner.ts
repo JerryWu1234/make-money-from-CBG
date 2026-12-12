@@ -122,9 +122,14 @@ export async function crawl(
   const minutes =
     validateHeadRefreshSettings(options.headRefresh ?? DEFAULT_HEAD_REFRESH).listingAgeMinutes ??
     DEFAULT_LISTING_AGE_MINUTES;
-  const retries = store
+  let retries = store
     .retryItems(options.keys, options.refresh)
     .filter((item) => !options.watch || isRecentListing(item.sellingTime, minutes));
+  if (source.detailFromCurrentList && retries.length) {
+    const current = await source.prepare();
+    const versions = new Map(current.items.map((item) => [item.key, item.sellingTime]));
+    retries = retries.filter((item) => versions.get(item.key) === item.sellingTime);
+  }
   const retryFailed = new Set<string>();
   if (retries.length) {
     const retryRunning = { new: 0, old: 0 };
@@ -173,7 +178,7 @@ export async function crawl(
       publish({
         current: item.name || item.eid,
         retryCompleted,
-        detailProgress: `正在补采 ${index + 1}/${retries.length}：打开已保存商品链接…`,
+        detailProgress: `正在补采 ${index + 1}/${retries.length}：${source.detailFromCurrentList ? "定位当前列表头像" : "打开已保存商品链接"}…`,
       });
       let settled = false,
         browserInterrupted = false;

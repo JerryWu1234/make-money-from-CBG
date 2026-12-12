@@ -14,6 +14,7 @@ vi.mock("../browser-settings", () => ({
 vi.mock("../native-access", () => ({
   nativeAccess: async () => f.adapter,
   nativeAccessOwner: () => ({ owner: "native", fence: 1, expiresAt: Date.now() + 100000 }),
+  runNativeFullSearch: vi.fn(async () => undefined),
 }));
 vi.mock("../adapters/native-query-health", () => ({
   bindNativeCrawlSource: () => ({ source: {}, context: () => undefined }),

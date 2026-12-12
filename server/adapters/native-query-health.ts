@@ -9,6 +9,7 @@ import {
   querySubjectContext,
 } from "../query-health/runtime";
 import {
+  type ActionPlan,
   type NativeNavigationReceipt,
   type NativeNavigationDocument,
   type PageSnapshot,
@@ -58,10 +59,12 @@ export function bindNativeCrawlSource(
     };
     if (
       !prior ||
+      prior.pageId !== context.pageId ||
       prior.pageGeneration !== context.pageGeneration ||
       prior.browserSessionEpoch !== context.browserSessionEpoch ||
       prior.runId !== context.runId ||
-      prior.stopEpoch !== context.stopEpoch
+      prior.stopEpoch !== context.stopEpoch ||
+      prior.sourceKind !== context.sourceKind
     ) {
       governor.registerPage(context);
       bindQuerySubject(subject, governor, context);
@@ -121,7 +124,7 @@ export function bindNativeCrawlSource(
       };
       const returned = await adapter.returnToList(signal);
       if (!returned.listing) throw new UnsupportedAdapterOperation("返回角色列表结果读取");
-      await acceptListing(returned.listing, pending);
+      await acceptListing(returned.listing, pending, returned);
       return beginListing(operation, target);
     }
     const sort = typeof target === "string" ? target : snapshot.listing.order;
@@ -153,8 +156,9 @@ export function bindNativeCrawlSource(
   const acceptListing = async (
     value: ListingPage,
     pending: PendingListing,
+    observed?: PageSnapshot,
   ): Promise<ListingPage> => {
-    const snapshot = await adapter.snapshot();
+    const snapshot = observed ?? (await adapter.snapshot());
     const { subject, query, context, observationOnly } = pending;
     const sameDocument =
       snapshot.context.pageId === context.pageId &&
@@ -282,10 +286,13 @@ export function bindNativeCrawlSource(
         const target = receipt!.plan.target;
         if (target.kind === "refresh-list" || target.kind === "return-to-list") {
           try {
-            current = moveObservedQuery(subject, query, snapshot.context, receipt!.plan.actionId, {
-              ...target,
-              openingActionId: ownedReturnAction(receipt!),
-            });
+            current = moveObservedQuery(
+              subject,
+              query,
+              { pageId: snapshot.context.pageId, pageGeneration: snapshot.context.pageGeneration },
+              receipt!.plan.actionId,
+              { ...target, openingActionId: ownedReturnAction(receipt!) },
+            );
             if (subjects.get(context.pageId) === subject) subjects.delete(context.pageId);
             subjects.set(snapshot.context.pageId, subject);
             linkedDocument = true;
@@ -387,6 +394,19 @@ export function bindNativeCrawlSource(
     return value;
   };
   const detail = async (item: Listing) => {
+    let origin = await adapter.snapshot();
+    if (
+      !origin.listing &&
+      (origin.productIdentity?.serverId !== item.serverId ||
+        origin.productIdentity.eid !== item.eid)
+    ) {
+      origin = await adapter.returnToList(signal);
+      if (!origin.listing) throw new UnsupportedAdapterOperation("返回角色列表结果读取");
+    }
+    // The avatar action must use the scope of the list that actually owns it,
+    // including when returning from a different role just updated the binding.
+    currentSubject = subjectFor(origin);
+    current = querySubjectContext(currentSubject);
     const result = await raw.detail(item);
     const snapshot = await adapter.snapshot();
     const subject = subjectFor(snapshot);
@@ -414,7 +434,10 @@ export function bindNativeCrawlSource(
   const scope = {
     activity: adapter.activity,
     crawlLease,
-    context: () => (currentSubject ? querySubjectContext(currentSubject) : current),
+    context: (plan?: ActionPlan) => {
+      const subject = plan ? subjects.get(plan.pageId) : currentSubject;
+      return subject ? querySubjectContext(subject) : current;
+    },
   };
   const source: CrawlSource = {
     ...raw,

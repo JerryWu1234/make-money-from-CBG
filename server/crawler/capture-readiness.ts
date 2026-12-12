@@ -4,7 +4,12 @@ import { crawlAccessFailure } from "./types";
 import { completeSchoolSkillsFromText, schoolSkillsComplete } from "./school-skills";
 import { isCurrentRoleCapture, roleIdentityIssues } from "./role-identity";
 import { browserConnectionFailure } from "../browser-connection";
-import { isRoleValuationSource, ROLE_NUMERIC_FIELDS, roleNumericIssues } from "./valuation-source";
+import {
+  advancedMountSkillLevelCount,
+  isRoleValuationSource,
+  ROLE_NUMERIC_FIELDS,
+  roleNumericIssues,
+} from "./valuation-source";
 import { fieldEvidence } from "./field-evidence";
 
 export class IncompleteCaptureError extends Error {
@@ -178,13 +183,36 @@ export function captureIssues(
   const roleEvidenceRequired = roleContext && (requireEvidence || isCurrentRoleCapture(detail));
   if (requireEvidence && !detail.sourceEvidence)
     issues.push("详情字段来源和源版本尚未核验，需补采");
-  for (const tab of detail.tabs)
+  const mountSkillCount =
+    detail.nativeTabCapture &&
+    detail.sourceEvidence?.stable &&
+    detail.valuation?.source.serverId === detail.sourceEvidence.serverId &&
+    detail.valuation?.source.eid === detail.sourceEvidence.eid
+      ? advancedMountSkillLevelCount(detail.valuation?.source)
+      : 0;
+  for (const tab of detail.tabs) {
+    const skillItems =
+      tab.name.split(" / ")[0] === "坐骑"
+        ? tab.items?.filter((item) => item.location === "jinjie_skill_grid") || []
+        : [];
     for (const item of tab.items || [])
       if (
         ((item.kind === "skill" && item.category !== "召唤兽技能") || item.kind === "innerSkill") &&
-        !/^\d{1,3}$/.test(item.level || "")
+        !/^\d{1,3}$/.test(item.level || "") &&
+        !(
+          item.category === "孩子技能" &&
+          item.location === "child_skill_table" &&
+          item.description
+        ) &&
+        !(
+          mountSkillCount > 0 &&
+          skillItems.length <= mountSkillCount &&
+          skillItems.includes(item) &&
+          item.description
+        )
       )
         issues.push(`「${tab.name}」${item.name}的技能等级未完整读取，需补采`);
+  }
   if (detail.sourceEvidence && !detail.sourceEvidence.stable)
     issues.push("本次详情源版本未确认一致，需补采");
   if (detail.sourceEvidence && includeAssets) {

@@ -24,6 +24,31 @@ export function equipmentNameUnresolved(name: string) {
   );
 }
 
+export function isKunAxe(
+  name: string,
+  location: string | undefined,
+  description: string,
+  restrictions: string,
+) {
+  return (
+    location === "role_using_equip_2" &&
+    /[（(]坤[）)]$/.test(name) &&
+    /^【装备角色】影精灵$/m.test(restrictions) &&
+    /^铸斧原始造型[：:]\s*\S+/m.test(description)
+  );
+}
+
+export function isTrackedSocketGem(attrs: Record<string, string>) {
+  const type = cleanDescription(attrs.data_equip_type_desc || "");
+  return (
+    !!attrs.data_trace_text &&
+    attrs.data_trace_text === attrs.data_equip_location &&
+    /^等级\s+\d{1,3}[ \t]*$/m.test(cleanDescription(attrs.data_equip_desc || "")) &&
+    /^【镶嵌装备】\S/m.test(type) &&
+    (/^【镶嵌效果】\S/m.test(type) || (/宝石材料/.test(type) && /^增加\s*\d+\s*点\S/m.test(type)))
+  );
+}
+
 export interface WornEquipmentSource {
   serverId: string;
   eid: string;
@@ -95,6 +120,7 @@ export function observedEquipmentCategory(category = "", location = "", modelId 
   if (modelId === "3995") return "材料 · 附魔宝珠";
   if (modelId === "56973") return "道具 · 坐骑玄灵珠";
   if (modelId === "61719") return "材料 · 五色灵尘";
+  if (modelId === "64451") return "道具";
   if (modelId === "612") return "材料 · 制造指南书";
   if (modelId === "4034") return "材料 · 点化石";
   if (modelId === "17320") return "消耗品";
@@ -324,7 +350,14 @@ export function coreEquipmentDescription(value: string, knownJewelry = false) {
 }
 export function itemFromAttributes(attrs: Record<string, string>, index: number): DetailItem {
   const officialModel = officialModelFromAttributes(attrs);
-  const skillType = attrs.data_skill_type || attrs["data-skill-type"] || "";
+  const isAdvancedMountSkill =
+    attrs.data_equip_location === "jinjie_skill_grid" && attrs.data_tip_box === "RoleSkillTipsBox";
+  const isChildSkill =
+    attrs.data_equip_location === "child_skill_table" && attrs.data_tip_box === "RoleSkillTipsBox";
+  const skillType =
+    attrs.data_skill_type ||
+    attrs["data-skill-type"] ||
+    (isAdvancedMountSkill ? "riderSkill" : isChildSkill ? "childSkill" : "");
   const skill = !!skillType;
   const elementName = [
     attrs.data_equip_name,
@@ -337,6 +370,8 @@ export function itemFromAttributes(attrs: Record<string, string>, index: number)
     elementName ||
     (modelName && !equipmentNameUnresolved(modelName) ? modelName : `图标 ${index + 1}`);
   const level = attrs.data_equip_level || attrs.data_visible_level;
+  const skillDescription =
+    isAdvancedMountSkill || isChildSkill ? cleanDescription(attrs.data_equip_desc || "") : "";
   if (skill)
     return {
       index,
@@ -350,10 +385,13 @@ export function itemFromAttributes(attrs: Record<string, string>, index: number)
             life_skill: "生活技能",
             assist_skill: "辅助技能",
             cifu: "召唤兽技能",
+            childSkill: "孩子技能",
             neidan: "内丹",
           } as Record<string, string>
         )[skillType] || "技能",
       ...(level ? { level } : {}),
+      ...(isAdvancedMountSkill || isChildSkill ? { location: attrs.data_equip_location } : {}),
+      ...(skillDescription ? { description: skillDescription } : {}),
       ...(skillType === "cifu"
         ? {
             skillObservation: {
@@ -398,8 +436,11 @@ export function itemFromAttributes(attrs: Record<string, string>, index: number)
   ].find((value) => value?.trim() && !/^\d+$/.test(value.trim()));
   const wornRoleSlot = /^role_using_equip_(?:[1-6]|18[7-9]|190)$/.test(location || "");
   const modelCategory = !wornRoleSlot && !declaredCategory ? officialModel?.category : undefined;
+  const kunAxe = isKunAxe(name, location, cleanDescription(rawDescription), restrictions);
+  const socketGem = isTrackedSocketGem(attrs);
+  const descriptionCategory = kunAxe ? "人物装备 · 武器" : socketGem ? "材料 · 宝石" : undefined;
   const observedCategory = observedEquipmentCategory(
-    declaredCategory || modelCategory,
+    declaredCategory || modelCategory || descriptionCategory,
     location,
     modelId,
   );
@@ -433,7 +474,9 @@ export function itemFromAttributes(attrs: Record<string, string>, index: number)
         ? ("official-model" as const)
         : declaredCategory
           ? ("element" as const)
-          : ("official-slot" as const);
+          : descriptionCategory
+            ? ("description" as const)
+            : ("official-slot" as const);
   return {
     index,
     name,

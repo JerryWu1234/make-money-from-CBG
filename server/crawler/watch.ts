@@ -119,6 +119,10 @@ export async function watchCrawl(
     for (const item of store.pendingItems())
       if (
         recent(item) &&
+        (!source.detailFromCurrentList ||
+          currentPage?.items.some(
+            (listing) => listing.key === item.key && listing.sellingTime === item.sellingTime,
+          )) &&
         !inFlight.has(item.key) &&
         (!failedVersions.has(item.key) || failedVersions.get(item.key) !== item.sellingTime)
       )
@@ -449,16 +453,36 @@ export async function watchCrawl(
     message: `从第1页检查上架${listingAgeMinutes}分钟以内的商品，遇到超窗商品后等待刷新。`,
   });
   try {
-    beginScan(await source.prepare(order));
+    const prepared = await source.prepare(order);
+    const expiredFirstPage =
+      source.detailFromCurrentList &&
+      source.refresh &&
+      prepared.page === 1 &&
+      prepared.items.length > 0 &&
+      prepared.items.every((item) => !recent(item));
+    // A resumed Chrome tab can still show the previous run's entire expired page.
+    // Validate it before requesting a fresh search once. Later refreshes use the timer.
+    if (expiredFirstPage) checkPage(prepared, 1, order);
+    const first =
+      prepared.page === 1 && !expiredFirstPage
+        ? prepared
+        : await (source.refresh ? source.refresh(order) : source.page(1));
+    beginScan(first);
     scheduleHeadCheck();
     while (true) {
       check();
+      const refreshDue = Date.now() >= nextHeadCheck;
       // 先登记刷新后的第一页，避免旧队列抢在本页新号前派发。
-      if (!(historyPage === 1 && itemIndex === 0 && currentPage)) pump();
+      if (!refreshDue && !(historyPage === 1 && itemIndex === 0 && currentPage)) pump();
       publish({ nextHeadCheckAt: new Date(nextHeadCheck).toISOString() });
-      // 刷新不等待整轮扫描或详情结束；只在列表动作之间切回首页。
-      if (Date.now() >= nextHeadCheck) {
+      if (refreshDue) {
         publish({ message: "刷新时间已到，正在回首页读取最新列表；在途详情继续完成。" });
+        if (source.detailFromCurrentList) {
+          // 原生采集共用一个 Chrome 列表入口。先封住旧页派发，让当前角色采完再刷新。
+          currentPage = undefined;
+          await Promise.allSettled(inFlight.values());
+          check();
+        }
         // 生产 Source 刷新页面后直接读取自然返回的第一页；兼容旧的 Source 实现。
         const first = source.refresh ? await source.refresh(order) : await source.prepare(order);
         check();
@@ -558,6 +582,13 @@ export async function watchCrawl(
         // 到点中断的范围尚未核验完，不推进水位或清理未检查的列表页。
         if (!discovered) continue;
         if (discovered.complete) {
+          if (source.detailFromCurrentList) {
+            pump();
+            if (inFlight.size) {
+              await waitForWork(true);
+              continue;
+            }
+          }
           previousSignature = discovered.signature;
           previousLastTime = discovered.lastTime ?? undefined;
           reachedListEnd = !reachedBoundary && historyPage >= totalPages;

@@ -233,6 +233,44 @@ it("a helper activity grant failure stops the host without dispatching input", (
   expect(f.helperWrites.some((command) => command.command === "execute")).toBe(false);
   expect(f.serverWrites.some((message) => message.error === "activity-grant-failed")).toBe(true);
 });
+it("a rejected preflight releases its action reservation and a dispatched action needs a helper receipt", () => {
+  const f = fixture(),
+    activity = f.lease();
+  f.control("begin", activity);
+  f.grant(activity);
+  const plan = {
+    actionId: "stale-avatar",
+    pageId: "page",
+    pageGeneration: 1,
+    stopEpoch: 0,
+    browserSessionEpoch: "session",
+    target: { kind: "listing-detail", serverId: "1", eid: "role" },
+    activity,
+  };
+  const preflightFailure = {
+    kind: "command-result",
+    ok: false,
+    posted: false,
+    error: "target-changed",
+  };
+  f.send({ kind: "command", command: "execute", plan });
+  f.chrome({ ...preflightFailure, actionId: plan.actionId });
+  expect(f.serverWrites.at(-1)).toMatchObject({ actionId: plan.actionId, posted: false });
+  expect(f.host.authority.pending.size).toBe(0);
+  expect(f.helperWrites.some(({ command }) => command === "execute")).toBe(false);
+  const fresh = { ...plan, actionId: "fresh-avatar" };
+  f.send({ kind: "command", command: "execute", plan: fresh });
+  f.chrome({
+    kind: "command-proof",
+    actionId: fresh.actionId,
+    proof: { actionId: fresh.actionId, pageId: "page", pageGeneration: 1, semantic: fresh.target },
+  });
+  expect(f.helperWrites.at(-1)).toMatchObject({ command: "execute", plan: fresh });
+  f.chrome({ ...preflightFailure, actionId: fresh.actionId });
+  expect(f.serverWrites.at(-1)).not.toMatchObject({ actionId: fresh.actionId });
+  f.result({ actionId: fresh.actionId, ok: true, posted: true });
+  expect(f.serverWrites.at(-1)).toMatchObject({ actionId: fresh.actionId, posted: true });
+});
 it("a legacy awake-only helper ACK cannot authorize input", () => {
   const f = fixture(),
     lease = f.lease();

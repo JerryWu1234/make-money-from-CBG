@@ -229,7 +229,7 @@ socket.on("data", (data) => {
           writeHelper({ command: "status", actionId: message.actionId });
           continue;
         }
-        if (["observe", "focus"].includes(message.command)) {
+        if (["observe", "focus", "open-cbg"].includes(message.command)) {
           if (
             !/^[a-zA-Z0-9_-]{1,100}$/.test(message.actionId) ||
             pending.has(message.actionId) ||
@@ -279,7 +279,7 @@ socket.on("data", (data) => {
         }
         const record =
           message.command === "execute"
-            ? authority.reserve(message.plan)
+            ? Object.assign(authority.reserve(message.plan), { kind: "execute" })
             : { ...message, generation: authority.generation, dispatched: false };
         pending.set(message.plan.actionId, record);
         native(message);
@@ -329,7 +329,13 @@ process.stdin.on("data", (data) => {
       else if (message.kind === "command-result") {
         const record = pending.get(message.actionId);
         if (record?.kind === "resume") resumeAck(message.actionId, record, "extension", message);
-        else if (pending.delete(message.actionId))
+        else if (record) {
+          if (record.kind === "execute") {
+            // Only the helper can settle a dispatch that already received proof.
+            if (record.dispatched || message.ok !== false || message.posted !== false) continue;
+            authority.complete(message.actionId);
+          }
+          pending.delete(message.actionId);
           server(
             record?.kind === "observe" && message.posted !== false
               ? {
@@ -341,6 +347,7 @@ process.stdin.on("data", (data) => {
                 }
               : { ...message, kind: "input-result" },
           );
+        }
       } else if (message.kind === "command-proof") {
         const command = pending.get(message.actionId);
         if (

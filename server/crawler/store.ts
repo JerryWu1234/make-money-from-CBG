@@ -327,7 +327,7 @@ export class CrawlStore {
       const now = new Date().toISOString();
       const old = this.db
         .prepare(
-          "SELECT status, selling_time, detail_json, json_extract(detail_json,'$.captureVersion') AS version,json_array_length(json_extract(detail_json,'$.valuation.issues')) AS valuation_issues,json_extract(detail_json,'$.equipmentCapture.complete') AS equipment_complete,json_array_length(json_extract(detail_json,'$.equipmentCapture.issues')) AS equipment_issues,json_extract(detail_json,'$.petCapture.complete') AS pet_complete,json_array_length(json_extract(detail_json,'$.petCapture.issues')) AS pet_issues FROM listings WHERE key=?",
+          "SELECT url, ordersn, status, selling_time, detail_json, json_extract(detail_json,'$.captureVersion') AS version,json_array_length(json_extract(detail_json,'$.valuation.issues')) AS valuation_issues,json_extract(detail_json,'$.equipmentCapture.complete') AS equipment_complete,json_array_length(json_extract(detail_json,'$.equipmentCapture.issues')) AS equipment_issues,json_extract(detail_json,'$.petCapture.complete') AS pet_complete,json_array_length(json_extract(detail_json,'$.petCapture.issues')) AS pet_issues FROM listings WHERE key=?",
         )
         .get(item.key);
       // 同一商品重新上架时更新原记录、重采详情，不插入重复商品。
@@ -341,6 +341,8 @@ export class CrawlStore {
         old.pet_complete === 1 &&
         !old.pet_issues &&
         !hasUnconfirmedEmptyEquipment(old.detail_json ? JSON.parse(String(old.detail_json)) : null);
+      const url =
+        item.url || (old?.ordersn === item.ordersn && typeof old.url === "string" ? old.url : "");
       this.db
         .prepare(`INSERT INTO listings(key,server_id,eid,ordersn,url,selling_time,created_time,name,price,listing_json,first_seen_at,last_seen_at)
       VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET ordersn=excluded.ordersn,url=excluded.url,selling_time=excluded.selling_time,
@@ -350,12 +352,12 @@ export class CrawlStore {
           item.serverId,
           item.eid,
           item.ordersn,
-          item.url,
+          url,
           item.sellingTime,
           item.createdTime,
           item.name,
           item.price,
-          JSON.stringify(compactListing(item)),
+          JSON.stringify(compactListing({ ...item, url })),
           now,
           now,
         );
@@ -532,7 +534,7 @@ export class CrawlStore {
       // connection may have committed between the earlier reuse checks and BEGIN.
       const current = this.db
         .prepare(
-          "SELECT status,collected_at,server_id,eid,ordersn,selling_time,price FROM listings WHERE key=?",
+          "SELECT url,status,collected_at,server_id,eid,ordersn,selling_time,price FROM listings WHERE key=?",
         )
         .get(item.key);
       const newer =
@@ -588,12 +590,14 @@ export class CrawlStore {
       }
       this.archive(item.key, detail);
       detail = compactDetail(detail);
+      const url = item.url || detail.url || (typeof current?.url === "string" ? current.url : "");
       const result = this.db
         .prepare(
-          "UPDATE listings SET listing_json=?,price=?,detail_json=?,status=?,error=?,collected_at=? WHERE key=?",
+          "UPDATE listings SET url=?,listing_json=?,price=?,detail_json=?,status=?,error=?,collected_at=? WHERE key=?",
         )
         .run(
-          JSON.stringify(compactListing(item)),
+          url,
+          JSON.stringify(compactListing({ ...item, url })),
           item.price,
           JSON.stringify(detail),
           partial ? "pending" : complete ? "complete" : "failed",

@@ -71,6 +71,18 @@ const source = (rows: Listing[] = []): CrawlSource => {
     detail: vi.fn(async (row) => detail(row)),
   };
 };
+it("leaves saved roles pending when their avatars are absent from the current list", async () => {
+  const db = memory();
+  const listed = item(1);
+  const absent = item(2);
+  db.observe(listed);
+  db.observe(absent);
+  const src = source([listed]);
+  src.detailFromCurrentList = true;
+  await crawl(src, db, new AbortController().signal, vi.fn(), { backfillOnly: true });
+  expect(src.detail).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ key: listed.key }));
+  expect(db.detail(absent.key)).toMatchObject({ status: "pending" });
+});
 async function flush() {
   for (let index = 0; index < 120; index++) await Promise.resolve();
 }

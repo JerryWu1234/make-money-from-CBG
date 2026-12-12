@@ -28,11 +28,13 @@ function savedConcurrency() {
 }
 export function CrawlPanel({
   ready,
+  canPrepare = false,
   onRunning,
   onPrepare,
   preparationError,
 }: {
   ready: boolean;
+  canPrepare?: boolean;
   onRunning: (running: boolean) => void;
   onPrepare?: () => Promise<void>;
   preparationError?: string | null;
@@ -166,7 +168,7 @@ export function CrawlPanel({
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(command === "start" ? { concurrency: count } : {}),
-          signal: AbortSignal.timeout(15000),
+          signal: AbortSignal.timeout(command === "start" ? 120000 : 15000),
         });
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || "采集操作失败");
@@ -221,7 +223,7 @@ export function CrawlPanel({
                 busy ||
                 waitingForReady ||
                 !!status?.running ||
-                (!ready && !(status?.checkpoint && onPrepare))
+                (!ready && !((canPrepare || status?.checkpoint) && onPrepare))
               }
               onClick={() => void action("start")}
             >

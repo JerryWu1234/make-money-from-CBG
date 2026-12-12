@@ -36,19 +36,20 @@ export function App() {
   const sequence = useRef(0);
   const startingRef = useRef(false);
   const nativeOpenRequested = useRef(false);
+  const lastStatusJson = useRef("");
   const setSettingsBusy = useCallback((busy: boolean) => {
     browserSettingsBusyRef.current = busy;
     setBrowserSettingsBusy(busy);
   }, []);
 
-  const request = useCallback(async (start = false) => {
+  const request = useCallback(async (start = false, auto = false) => {
     if (start && browserSettingsBusyRef.current) return;
     if (startingRef.current || (!start && active.current)) return;
     const id = ++sequence.current;
     active.current?.abort();
     const controller = new AbortController();
     active.current = controller;
-    if (start) {
+    if (start && !auto) {
       startingRef.current = true;
       setStarting(true);
     }
@@ -58,16 +59,26 @@ export function App() {
         method: start ? "POST" : "GET",
         cache: "no-store",
         signal: controller.signal,
-        ...(start ? { headers: { "Content-Type": "application/json" }, body: "{}" } : {}),
+        ...(start
+          ? {
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(auto ? { auto: true } : {}),
+            }
+          : {}),
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || "服务请求失败");
       if (id !== sequence.current) return;
-      setResult(normalizeBrowserState(data as OpenCbgResult));
+      const nextJson = JSON.stringify(data);
+      if (nextJson !== lastStatusJson.current) {
+        lastStatusJson.current = nextJson;
+        setResult(normalizeBrowserState(data as OpenCbgResult));
+      }
       if (data.activeBrowserMode) setBrowserMode(data.activeBrowserMode);
       setTransportError(null);
     } catch (error) {
       if (id !== sequence.current) return;
+      lastStatusJson.current = "";
       setTransportError(
         controller.signal.aborted
           ? "状态读取超时，正在重新连接本地服务…"
@@ -142,10 +153,15 @@ export function App() {
       nativeOpenRequested.current = false;
       return;
     }
-    if (browserSettingsBusy || running || crawling || nativeOpenRequested.current) return;
+    if (browserSettingsBusy || running || crawling || nativeOpenRequested.current || !result)
+      return;
+    if (result.url || result.isLoggedIn || result.workflowStep === "completed") {
+      nativeOpenRequested.current = true;
+      return;
+    }
     nativeOpenRequested.current = true;
-    void request(true);
-  }, [nativeMode, browserSettingsBusy, running, crawling, request]);
+    void request(true, true);
+  }, [nativeMode, browserSettingsBusy, running, crawling, result, request]);
 
   return (
     <main className="container container-results">
@@ -173,7 +189,7 @@ export function App() {
           <h1 className="title">{nativeMode ? "藏宝阁角色采集" : "藏宝阁角色查询"}</h1>
           <p className="subtitle">
             {nativeMode
-              ? "切换后只打开藏宝阁首页并连接扩展。需要登录时在官网完成，登录状态会显示在此页；然后请手动点击“全服搜索”。角色列表就绪后，“开始采集详情”才会亮起。"
+              ? "切换后只打开藏宝阁首页并连接扩展。需要登录时在官网完成，登录状态会显示在此页；登录后直接点击「开始采集详情」即可自动跳到全服搜索并继续。"
               : "扫码登录后，自动进入跨服购买，同时选择1年以内服、1到3年服、3年以上服，再加载角色列表。"}
           </p>
         </header>
@@ -206,7 +222,7 @@ export function App() {
                 })}
               </section>
             )}
-            {(!nativeMode || transportError || result?.error) && (
+            {(!nativeMode || transportError || result?.error || !result?.url) && (
               <button
                 id="open-cbg-btn"
                 className="btn-primary"
@@ -214,7 +230,11 @@ export function App() {
                 onClick={() => void request(true)}
               >
                 {nativeMode
-                  ? "重新打开藏宝阁首页"
+                  ? !result?.url && !transportError && !result?.error
+                    ? starting
+                      ? "正在打开…"
+                      : "打开藏宝阁页面"
+                    : "重新打开藏宝阁首页"
                   : starting
                     ? "正在开始…"
                     : querying
@@ -228,7 +248,7 @@ export function App() {
             )}
             <p className="status-note">
               {nativeMode ? (
-                "扩展会绑定当前藏宝阁页面并回显连接、登录状态。登录后请手动点击“全服搜索”；角色列表就绪后采集按钮才可用。"
+                "扩展会绑定当前藏宝阁页面并回显连接、登录状态。登录后可直接点击“开始采集详情”自动完成全服搜索。"
               ) : (
                 <>
                   {result?.workPagesVisible
@@ -253,7 +273,7 @@ export function App() {
             )}
             {result && (
               <section
-                className={`status-box ${result.error ? "status-error" : completed ? "status-success" : "status-loading"}`}
+                className={`status-box ${result.error || (nativeMode && result.connected && !result.url) ? "status-error" : completed || (nativeMode && result.isLoggedIn) ? "status-success" : "status-loading"}`}
                 aria-live="polite"
               >
                 <div className="status-header-row">
@@ -267,12 +287,14 @@ export function App() {
                           : nativeMode && result.needLogin
                             ? "等待藏宝阁登录"
                             : nativeMode && result.isLoggedIn
-                              ? "已登录，等待手动全服搜索"
-                              : nativeMode && result.connected
-                                ? "扩展已连接，等待页面状态确认"
-                                : nativeMode
-                                  ? "等待扩展连接"
-                                  : "准备就绪"}
+                              ? "已登录，可直接开始采集"
+                              : nativeMode && result.connected && !result.url
+                                ? "未检测到藏宝阁页面"
+                                : nativeMode && result.connected
+                                  ? "扩展已连接，等待页面状态确认"
+                                  : nativeMode
+                                    ? "等待扩展连接"
+                                    : "准备就绪"}
                   </strong>
                   {result.isLoggedIn && !transportError && (
                     <span className="login-pill pill-logged">已登录</span>
@@ -310,7 +332,15 @@ export function App() {
         </div>
 
         <CrawlPanel
-          ready={!browserSettingsBusy && completed && result?.isLoggedIn === true && !running}
+          ready={
+            !browserSettingsBusy &&
+            result?.isLoggedIn === true &&
+            !running &&
+            !transportError &&
+            !result?.error &&
+            (nativeMode || completed)
+          }
+          canPrepare={nativeMode && !browserSettingsBusy && !running}
           onRunning={setCrawling}
           onPrepare={browserSettingsBusy ? undefined : () => request(true)}
           preparationError={starting || running ? null : transportError || result?.error?.message}

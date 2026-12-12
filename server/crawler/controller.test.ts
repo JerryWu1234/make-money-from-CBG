@@ -55,6 +55,9 @@ vi.mock("./access-guard", () => ({ watchCrawlAccess: mocks.watchLogin }));
 vi.mock("../analysis/controller", () => ({ appendCapturedAnalysis: mocks.enqueue }));
 vi.mock("../diagnostics", () => ({ diagnostics: { record: vi.fn() }, watchWorkPage: vi.fn() }));
 
+vi.mock("../browser-settings", () => ({
+  browserSettings: () => ({ mode: "dedicated", accessAdapter: "playwright" }),
+}));
 vi.mock("../official-access", () => ({
   officialGovernor: () => ({ read: () => ({ state: "ready", policy: { newTaskQuota: 3 } }) }),
   bindOfficialPage: vi.fn(),
@@ -322,7 +325,15 @@ it("模块重载保留采集进度、同一个在途任务和暂停控制器，�
   expect(await reloaded.startCrawl()).toMatchObject({ started: false, activity: started.activity });
   expect(mocks.acquire).toHaveBeenCalledOnce();
   expect(mocks.createStore).toHaveBeenCalledOnce();
-  reloaded.stopCrawl();
+  const lease = started.activity!.lease!;
+  expect(() => reloaded.stopCrawl("manual", { ...lease, owner: "previous-run" })).toThrow(
+    "目标采集批次已变化",
+  );
+  expect(() => reloaded.stopCrawl("manual", { ...lease, fence: lease.fence + 1 })).toThrow(
+    "目标采集批次已变化",
+  );
+  expect(reloaded.crawlActivity()).toBe(started.activity);
+  reloaded.stopCrawl("manual", lease);
   await expect(started.activity!.completion).resolves.toMatchObject({
     running: false,
     phase: "paused",

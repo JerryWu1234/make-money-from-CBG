@@ -79,6 +79,83 @@ export function roleNumericIssues(
   });
 }
 
+/** The role parser exports every advanced mount skill ID and level, including unlearned entries. */
+export function advancedMountSkillLevelCount(source?: Record<string, unknown>): number {
+  const mount = object(source?.advancedMount);
+  const groups: unknown = mount?.mpSkill;
+  if (mount?.isJinJie !== 1 || !Array.isArray(groups) || groups.length !== 6) return 0;
+  const types = new Set<number>();
+  const ids = new Set<number>();
+  let learned = 0;
+  for (const value of groups) {
+    const group = object(value);
+    const type = finite(group?.type);
+    const skills: unknown = group?.skills;
+    if (
+      type === null ||
+      !Number.isInteger(type) ||
+      type < 1 ||
+      type > 6 ||
+      types.has(type) ||
+      !Array.isArray(skills) ||
+      !skills.length
+    )
+      return 0;
+    types.add(type);
+    for (const value of skills) {
+      const skill = object(value);
+      const id = finite(skill?.skill_id),
+        level = finite(skill?.level);
+      if (
+        id === null ||
+        !Number.isSafeInteger(id) ||
+        id <= 0 ||
+        ids.has(id) ||
+        level === null ||
+        !Number.isInteger(level) ||
+        level < 0 ||
+        level > 999
+      )
+        return 0;
+      ids.add(id);
+      if (level > 0) learned++;
+    }
+  }
+  return learned;
+}
+
+/** Match the selected mount's rendered levels with its full official skill table. */
+export function mountSkillLevelsMatch(
+  source: Record<string, unknown>,
+  mountIndex: number,
+  mountCount: number,
+  visibleLevels: string[],
+): boolean {
+  if (!visibleLevels.length || !visibleLevels.every((level) => /^[1-9]\d{0,2}$/.test(level)))
+    return false;
+  const riders = source.riders;
+  const entries = Array.isArray(riders) ? riders : Object.values(object(riders) || {});
+  if (entries.length !== mountCount) return false;
+  const levels = object(object(entries[mountIndex])?.all_skills);
+  if (!levels) return false;
+  const learned: string[] = [];
+  for (const [id, level] of Object.entries(levels)) {
+    if (
+      !/^[1-9]\d*$/.test(id) ||
+      typeof level !== "number" ||
+      !Number.isInteger(level) ||
+      level < 0 ||
+      level > 999
+    )
+      return false;
+    if (level > 0) learned.push(String(level));
+  }
+  return (
+    learned.length === visibleLevels.length &&
+    learned.sort().join(",") === [...visibleLevels].sort().join(",")
+  );
+}
+
 /** Source is the website's decoded role object, never login or account state. */
 export function normalizeValuationSource(source: Record<string, unknown>): ValuationCapture {
   const fields: ValuationCapture["fields"] = [],
