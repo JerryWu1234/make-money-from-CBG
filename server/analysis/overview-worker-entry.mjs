@@ -19,7 +19,9 @@ const requests = new Map();
 async function read(id, job) {
   try {
     // The store coalesces equal requests while each reader retains cancellation.
-    const result = await store.overviewAsync(job.options, job.controller.signal);
+    const result = job.options?.unsentFor
+      ? await store.emailRanking(job.options, job.controller.signal)
+      : await store.overviewAsync(job.options, job.controller.signal);
     parentPort.postMessage({ id, result });
   } catch (error) {
     parentPort.postMessage({

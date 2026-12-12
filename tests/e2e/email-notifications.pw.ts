@@ -2,23 +2,26 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { expect, test } from "@playwright/test";
 import { AnalysisStore } from "../../server/analysis/store";
+import type { ProductAnalysis } from "../../server/analysis/types";
+import { onRecommendationChange } from "../../server/analysis/recommendation-events";
 import { CrawlStore } from "../../server/crawler/store";
 import { EmailNotifications } from "../../server/notifications/service";
 import { EmailError } from "../../server/notifications/settings";
 import { accessState } from "../fixtures/access-state";
 import { analysisRecord } from "../fixtures/analysis";
 
-// Real form, settings validation, scheduling and SQLite ranking. No OS keychain or outgoing mail.
+// Real form, settings validation, events and SQLite ranking. No OS keychain or outgoing mail.
 test("邮件通知可先测试再开启，重开密码留空，支持手机布局和删除设置", async ({ page }, testInfo) => {
   const crawl = new CrawlStore(":memory:");
   const record = analysisRecord("notice");
   crawl.observe(record.listing);
   crawl.save(record.listing, record.detail!);
   const store = new AnalysisStore(crawl.db);
-  store.createRun("codex", "fixture", true);
+  const run = store.createRun("codex", "fixture", true);
+  const result = { valuation: { bare_role_value: 300, decision: "PASS" } } as ProductAnalysis;
   crawl.db
     .prepare("UPDATE analysis_tasks SET status='completed',result_json=?")
-    .run(JSON.stringify({ valuation: { bare_role_value: 300, decision: "PASS" } }));
+    .run(JSON.stringify(result));
   const deliveries: string[] = [];
   let saved: string | null = null;
   const notifications = new EmailNotifications(
@@ -37,10 +40,11 @@ test("邮件通知可先测试再开启，重开密码留空，支持手机布�
       expect(settings.appPassword).toBe("abcdefghijklmnop");
       deliveries.push(message.subject);
     },
-    async (unsentFor) => {
-      const { ranking } = store.overview({ unsentFor });
+    async (unsentFor, signal, keys) => {
+      const { ranking, rankingPagination } = await store.emailRanking({ unsentFor, keys }, signal);
       return {
         ranking,
+        hasMore: (rankingPagination?.total ?? 0) > ranking.length,
         markSent: () =>
           store.markRecommendationsEmailed(
             unsentFor,
@@ -49,6 +53,7 @@ test("邮件通知可先测试再开启，重开密码留空，支持手机布�
       };
     },
   );
+  onRecommendationChange(crawl.db, (keys) => notifications.notify(keys));
   const origin = "http://cbg-notifications.test";
   await page.route("**/*", async (route) => {
     const req = route.request();
@@ -128,15 +133,44 @@ test("邮件通知可先测试再开启，重开密码留空，支持手机布�
       .toEqual(["藏宝阁助手 · 邮件通知测试", "藏宝阁推荐榜 · 1 件新推荐"]);
     await page.keyboard.press("Escape");
     await expect(dialog).toHaveCount(0);
+    // No open settings dialog or status refresh while collection adds a new role.
+    const next = analysisRecord("new-notice");
+    crawl.observe(next.listing, "new");
+    crawl.save(next.listing, next.detail!);
+    expect(store.acquire("collector")).toBe(true);
+    expect(store.appendCaptured(run, "collector")).toBe(1);
+    const task = store.next(run)!;
+    expect(deliveries).toHaveLength(2);
+    store.finish(task, store.begin(task, "collector"), "collector", { state: "completed", result });
+    store.release("collector");
+    await expect
+      .poll(() => deliveries)
+      .toEqual([
+        "藏宝阁助手 · 邮件通知测试",
+        "藏宝阁推荐榜 · 1 件新推荐",
+        "藏宝阁推荐榜 · 1 件新推荐",
+      ]);
     await page.reload();
     await open.click();
     await expect(enabled).toBeChecked();
+    await expect(dialog.getByLabel("发件邮箱")).toHaveValue("sender@gmail.com");
+    await expect(dialog.getByLabel("发件人名称")).toHaveValue("角色提醒");
+    await expect(dialog.getByLabel("收件邮箱")).toHaveValue("receiver@example.org");
+    await expect(password).toHaveValue("");
     await expect(password).toHaveAttribute("placeholder", /留空沿用/);
+    await expect(dialog.getByText(/符合推荐条件后立即发信/)).toBeVisible();
+    await expect(dialog.getByText(/默认使用本机已保存/)).toBeVisible();
     await expect(dialog.getByText(/上次发送/)).toBeVisible();
+    const refresh = dialog.getByRole("button", { name: "刷新状态" });
+    await refresh.click();
+    await expect(refresh).toBeEnabled();
     await page.screenshot({ path: testInfo.outputPath("email-settings.png") });
     await page.setViewportSize({ width: 390, height: 844 });
     expect(await dialog.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
     await page.screenshot({ path: testInfo.outputPath("email-settings-mobile.png") });
+    await dialog.getByText("发送测试邮件").click();
+    await expect(dialog.getByRole("status")).toContainText("Gmail 已接受");
+    expect(deliveries).toHaveLength(4);
     await enabled.uncheck();
     await dialog.getByText("保存设置", { exact: true }).click();
     await expect(dialog.getByRole("status")).toContainText("自动通知已关闭");

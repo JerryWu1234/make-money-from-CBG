@@ -48,10 +48,15 @@ export function parseEmailSettings(
   input: Record<string, unknown>,
   saved?: EmailSettings,
 ): EmailSettings {
-  if (typeof input.enabled !== "boolean") throw new EmailError("请选择是否开启邮件通知");
-  const sender = address(input.sender, "发件人");
-  const recipient = address(input.recipient, "收件人");
-  const senderName = input.senderName ?? "";
+  const {
+    enabled = saved?.enabled,
+    sender: from = saved?.sender,
+    recipient: to = saved?.recipient,
+    senderName = saved?.senderName ?? "",
+  } = input;
+  if (typeof enabled !== "boolean") throw new EmailError("请选择是否开启邮件通知");
+  const sender = address(from, "发件人");
+  const recipient = address(to, "收件人");
   if (typeof senderName !== "string" || senderName.length > 60 || /[\r\n]/.test(senderName))
     throw new EmailError("发件人名称不能换行，最多 60 个字符");
   if (input.appPassword !== undefined && typeof input.appPassword !== "string")
@@ -60,7 +65,7 @@ export function parseEmailSettings(
     input.appPassword?.replace(/\s/g, "") || (sender === saved?.sender && saved.appPassword);
   if (!appPassword || !/^[a-z0-9]{16}$/i.test(appPassword))
     throw new EmailError("请填写此发件人对应的 16 位 Google 应用专用密码");
-  return { enabled: input.enabled, sender, senderName: senderName.trim(), recipient, appPassword };
+  return { enabled, sender, senderName: senderName.trim(), recipient, appPassword };
 }
 
 export type EmailVault = Pick<AsyncEntry, "getPassword" | "setPassword" | "deleteCredential">;
