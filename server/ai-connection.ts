@@ -26,26 +26,6 @@ import type {
   AiStatus,
   AnalysisRequestOptions,
 } from "./ai/types";
-import type { SavedRoleRecord } from "./crawler/types";
-import {
-  equipmentPricingPlan,
-  equipmentCaptureSearchable,
-  searchEquipmentPrices,
-  type EquipmentPricingSnapshot,
-} from "./analysis/equipment-pricing";
-import type { ValuationSettings } from "./analysis/valuation-types";
-import { createEquipmentSource } from "./analysis/browser-equipment-source";
-import { resumePricingItems } from "./analysis/pricing-progress";
-import {
-  petCaptureSearchable,
-  petInventory,
-  searchPetPricing,
-  type PetPricingSnapshot,
-} from "./analysis/pet-pricing";
-import { createPetSource } from "./analysis/browser-pet-source";
-import { searchPetGearPricing } from "./analysis/pet-gear-search";
-import type { PetGearPricingSnapshot } from "./analysis/pet-gear-inventory";
-
 export { startCodexLogin, codexLoginStatus, cancelCodexLogin } from "./ai/codex";
 
 const CONFIG_FILE = resolve("data/ai-connections.json");
@@ -245,100 +225,7 @@ export async function shutdownAiConnections() {
   await shutdownCodex();
 }
 
-const unusedEquipmentSource = {
-  async findCandidates() {
-    throw new Error("装备资料不足或无需查价，不应发起浏览器查询");
-  },
-  async readSource() {
-    throw new Error("装备资料不足或无需查价，不应读取报价网页");
-  },
-};
-async function searchEquipment(
-  record: SavedRoleRecord,
-  signal: AbortSignal,
-  settings?: ValuationSettings,
-  previous?: EquipmentPricingSnapshot,
-  onProgress?: (progress: import("./analysis/equipment-pricing").PricingSearchProgress) => void,
-  onCheckpoint?: (snapshot: EquipmentPricingSnapshot) => void,
-) {
-  try {
-    signal.throwIfAborted();
-    const plan = resumePricingItems(equipmentPricingPlan(record, settings), previous, true);
-    if (
-      !equipmentCaptureSearchable(record, plan) ||
-      !plan.items.some((item) => item.searchState === "pending")
-    )
-      return await searchEquipmentPrices(
-        record,
-        signal,
-        unusedEquipmentSource,
-        settings,
-        previous,
-        onCheckpoint,
-      );
-    const source = await createEquipmentSource(
-      signal,
-      record.listing.serverId,
-      onProgress,
-      record.listing.key,
-    );
-    try {
-      signal.throwIfAborted();
-      return await searchEquipmentPrices(record, signal, source, settings, previous, onCheckpoint);
-    } finally {
-      await source.close();
-    }
-  } catch (error) {
-    throw new Error(publicError(error));
-  }
-}
-const unusedPetSource = {
-  async findCandidates() {
-    throw new Error("宝宝资料不足或无需查价，不应发起浏览器查询");
-  },
-  async readSource() {
-    throw new Error("宝宝资料不足或无需查价，不应读取报价网页");
-  },
-};
-async function searchPets(
-  record: SavedRoleRecord,
-  signal: AbortSignal,
-  previous?: PetPricingSnapshot,
-) {
-  try {
-    signal.throwIfAborted();
-    const inventory = petInventory(record);
-    if (
-      !petCaptureSearchable(record, inventory) ||
-      !inventory.items.some((item) => item.status === "no_match")
-    )
-      return await searchPetPricing(record, signal, unusedPetSource, previous);
-    const source = await createPetSource(signal, record.listing.serverId);
-    try {
-      signal.throwIfAborted();
-      return await searchPetPricing(record, signal, source, previous);
-    } finally {
-      await source.close();
-    }
-  } catch (error) {
-    throw new Error(publicError(error));
-  }
-}
-
 /** Credentials remain inside the Node process; an analysis run fixes its provider and model. */
-async function searchPetGear(
-  record: SavedRoleRecord,
-  signal: AbortSignal,
-  previous?: PetGearPricingSnapshot,
-  pets?: PetPricingSnapshot,
-) {
-  try {
-    return await searchPetGearPricing(record, signal, previous, pets);
-  } catch (error) {
-    throw new Error(publicError(error));
-  }
-}
-
 export async function prepareAnalysisClient(provider: AiProvider, selectedModel?: string) {
   if (provider === "codex") {
     const account = await codexAccount();
@@ -350,9 +237,6 @@ export async function prepareAnalysisClient(provider: AiProvider, selectedModel?
     const model = selectedModel || (await codexModel());
     return {
       model,
-      searchEquipment,
-      searchPets,
-      searchPetGear,
       createSessionPool(concurrency: number) {
         const pool = new CodexPool(concurrency, model);
         const batch = beginCodexBatch();
@@ -455,9 +339,6 @@ export async function prepareAnalysisClient(provider: AiProvider, selectedModel?
     throw new Error("DeepSeek 模型不可用，请重新选择");
   return {
     model,
-    searchEquipment,
-    searchPets,
-    searchPetGear,
     async analyze(prompt: string, _schema: unknown, signal: AbortSignal) {
       try {
         return await requestDeepSeek(key, model, prompt, signal, 8192);

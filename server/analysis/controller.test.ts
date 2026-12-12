@@ -7,8 +7,6 @@ import {
 } from "../../tests/fixtures/analysis";
 import { createProfile } from "./profile";
 import { CAPTURE_VERSION } from "../crawler/compact";
-import { equipmentPricingPlan } from "./equipment-pricing";
-import { petInventory } from "./pet-pricing";
 import type { AnalysisClient } from "./runner";
 import { buildProductDocument } from "./product-document";
 import { valuationPrompt } from "./valuation-contract";
@@ -200,19 +198,10 @@ function captureFixture() {
         signal.addEventListener("abort", () => reject(signal.reason), { once: true });
       }),
   );
-  mocks.profile.mockReturnValue(createProfile("capture first", undefined, true, true));
+  mocks.profile.mockReturnValue(createProfile("capture first"));
   mocks.connect.mockResolvedValue({
     model: "test-model",
     analyze,
-    searchEquipment: async (r: typeof record) => ({
-      ...equipmentPricingPlan(r),
-      searchComplete: true,
-    }),
-    searchPets: async (r: typeof record) => ({
-      ...equipmentPricingPlan(r),
-      ...petInventory(r),
-      searchComplete: true,
-    }),
   });
   record.detail!.sourceEvidence = fixtureFieldEvidence(record.detail!, record.listing);
   return { record, analyze };
@@ -272,72 +261,66 @@ it("试分析缺资料时明确拒绝，不能自动采集", async () => {
   expect(analyze).not.toHaveBeenCalled();
   expect(crawl.db.prepare("SELECT count(*) n FROM analysis_runs").get()!.n).toBe(0);
 });
-it.each([false, true])(
-  "外部采集更新旧body断点后，分析读取已完成资料并保留冻结设置（分析装备：%s）",
-  async (assets) => {
-    const { record, analyze } = captureFixture();
-    mocks.profile.mockReturnValue(createProfile("capture first", undefined, assets, assets));
-    crawl.save(record.listing, record.detail!);
-    const controller = await import("./controller");
-    const run = (await controller.startAnalysis("codex"))!;
-    await vi.waitFor(() => expect(analyze).toHaveBeenCalledOnce());
-    await controller.pauseAnalysis(run.id);
-    const originalProfile = String(
-      crawl.db.prepare("SELECT profile_json FROM analysis_runs WHERE id=?").get(run.id)!
-        .profile_json,
+it("外部采集更新旧body断点后，分析读取已完成资料并保留裸号设置", async () => {
+  const { record, analyze } = captureFixture();
+  crawl.save(record.listing, record.detail!);
+  const controller = await import("./controller");
+  const run = (await controller.startAnalysis("codex"))!;
+  await vi.waitFor(() => expect(analyze).toHaveBeenCalledOnce());
+  await controller.pauseAnalysis(run.id);
+  const originalProfile = String(
+    crawl.db.prepare("SELECT profile_json FROM analysis_runs WHERE id=?").get(run.id)!.profile_json,
+  );
+  const incomplete = structuredClone(record.detail!);
+  incomplete.captureMode = "body";
+  delete incomplete.equipmentCapture;
+  delete incomplete.petCapture;
+  const oldRecord = { ...record, detail: incomplete };
+  const oldDocument = buildProductDocument(oldRecord);
+  const oldPrompt = valuationPrompt(oldDocument, oldRecord, JSON.parse(originalProfile));
+  crawl.db
+    .prepare(
+      "UPDATE analysis_tasks SET source_detail_json=?,input_text=?,input_hash=?,prompt_text=?,prompt_hash=? WHERE run_id=?",
+    )
+    .run(
+      JSON.stringify(incomplete),
+      oldDocument.text,
+      oldDocument.contentHash,
+      oldPrompt,
+      textHash(oldPrompt),
+      run.id,
     );
-    const incomplete = structuredClone(record.detail!);
-    incomplete.captureMode = "body";
-    delete incomplete.equipmentCapture;
-    delete incomplete.petCapture;
-    const oldRecord = { ...record, detail: incomplete };
-    const oldDocument = buildProductDocument(oldRecord);
-    const oldPrompt = valuationPrompt(oldDocument, oldRecord, JSON.parse(originalProfile));
-    crawl.db
-      .prepare(
-        "UPDATE analysis_tasks SET source_detail_json=?,input_text=?,input_hash=?,prompt_text=?,prompt_hash=? WHERE run_id=?",
-      )
-      .run(
-        JSON.stringify(incomplete),
-        oldDocument.text,
-        oldDocument.contentHash,
-        oldPrompt,
-        textHash(oldPrompt),
-        run.id,
-      );
-    crawl.save(record.listing, incomplete);
-    expect(
-      crawl.db.prepare("SELECT status FROM listings WHERE key=?").get(record.listing.key)!.status,
-    ).toBe("failed");
-    expect(
-      crawl.db.prepare("SELECT status FROM analysis_tasks WHERE run_id=?").get(run.id)!.status,
-    ).toBe("queued");
-    record.detail!.collectedAt = "2026-10-13T02:00:00Z";
-    record.detail!.tabs[0].fields.push({ name: "采集验证", value: "本次新资料" });
-    mocks.profile.mockReturnValue(createProfile("后改的设置不进入旧批次", undefined, false));
-    crawl.save(record.listing, record.detail!);
-    await controller.resumeAnalysis(run.id);
-    expect(mocks.startCrawl).not.toHaveBeenCalled();
-    await vi.waitFor(() => expect(analyze).toHaveBeenCalledTimes(2));
-    const task = crawl.db
-      .prepare(
-        "SELECT collected_at,input_text,prompt_text,source_detail_json FROM analysis_tasks WHERE run_id=?",
-      )
-      .get(run.id)!;
-    expect(task.collected_at).toBe(record.detail!.collectedAt);
-    expect(task.input_text).toContain("本次新资料");
-    expect(JSON.parse(String(task.source_detail_json)).captureMode).toBe("all");
-    if (!assets) expect(task.prompt_text).not.toContain(String(task.input_text));
-    expect(task.source_detail_json).toBe(
-      crawl.db.prepare("SELECT detail_json FROM listings WHERE key=?").get(record.listing.key)!
-        .detail_json,
-    );
-    expect(
-      crawl.db.prepare("SELECT profile_json FROM analysis_runs WHERE id=?").get(run.id)!
-        .profile_json,
-    ).toBe(originalProfile);
-  },
-);
+  crawl.save(record.listing, incomplete);
+  expect(
+    crawl.db.prepare("SELECT status FROM listings WHERE key=?").get(record.listing.key)!.status,
+  ).toBe("failed");
+  expect(
+    crawl.db.prepare("SELECT status FROM analysis_tasks WHERE run_id=?").get(run.id)!.status,
+  ).toBe("queued");
+  record.detail!.collectedAt = "2026-10-13T02:00:00Z";
+  record.detail!.tabs[0].fields.push({ name: "采集验证", value: "本次新资料" });
+  mocks.profile.mockReturnValue(createProfile("后改的设置不进入旧批次", undefined, false));
+  crawl.save(record.listing, record.detail!);
+  await controller.resumeAnalysis(run.id);
+  expect(mocks.startCrawl).not.toHaveBeenCalled();
+  await vi.waitFor(() => expect(analyze).toHaveBeenCalledTimes(2));
+  const task = crawl.db
+    .prepare(
+      "SELECT collected_at,input_text,prompt_text,source_detail_json FROM analysis_tasks WHERE run_id=?",
+    )
+    .get(run.id)!;
+  expect(task.collected_at).toBe(record.detail!.collectedAt);
+  expect(task.input_text).toContain("本次新资料");
+  expect(JSON.parse(String(task.source_detail_json)).captureMode).toBe("all");
+  expect(task.prompt_text).not.toContain(String(task.input_text));
+  expect(task.source_detail_json).toBe(
+    crawl.db.prepare("SELECT detail_json FROM listings WHERE key=?").get(record.listing.key)!
+      .detail_json,
+  );
+  expect(
+    crawl.db.prepare("SELECT profile_json FROM analysis_runs WHERE id=?").get(run.id)!.profile_json,
+  ).toBe(originalProfile);
+});
 it.each([false, true])("继续或重试分析不启动补采，缺资料保留待办（重试：%s）", async (retry) => {
   const { record, analyze } = captureFixture();
   crawl.save(record.listing, record.detail!);
@@ -428,7 +411,7 @@ it("试分析默认一件只写回所选商品的已证实分类", async () => {
     crawl.db.prepare("SELECT detail_json FROM listings WHERE key='b'").get()!.detail_json,
   ).toBe(before.detail_json);
 });
-it("已采齐资料直接查价和分析，不重新读取商品", async () => {
+it("已采齐资料直接分析裸号，不生成装备或宝宝报价", async () => {
   const { record, analyze } = captureFixture();
   crawl.save(record.listing, record.detail!);
   analyze.mockResolvedValueOnce({
@@ -453,8 +436,9 @@ it("已采齐资料直接查价和分析，不重新读取商品", async () => {
     )
     .get(run.id)!;
   expect(task.status).toBe("completed");
-  expect(JSON.parse(String(task.equipment_pricing_json)).searchComplete).toBe(true);
-  expect(JSON.parse(String(task.pet_pricing_json)).searchComplete).toBe(true);
+  expect(task.equipment_pricing_json).toBeNull();
+  expect(task.pet_pricing_json).toBeNull();
+  expect(JSON.parse(String(task.result_json)).valuation.asset_scope).toBe("body");
   expect(task.result_json).not.toBeNull();
   expect(mocks.startCrawl).not.toHaveBeenCalled();
   expect(mocks.retries).not.toHaveBeenCalled();
@@ -485,61 +469,18 @@ it.each([false, true])(
   },
 );
 
-it("只查装备批次冻结关闭宝宝查价，续跑不重新启用且不改通用设置", async () => {
-  const { record, analyze } = captureFixture();
-  record.detail!.tabs[0].fields.find((field) => field.name === "飞升/渡劫/化圣")!.value = "已飞升";
-  [150, 154, 130, 130, 130, 150, 125].forEach((level, index) => {
-    record.detail!.tabs[1].items![index].level = String(level);
-  });
-  crawl.save(record.listing, record.detail!);
-  const original = {
-    ...mocks.profile(),
-    ascendedSchoolFormulaConfirmations: { [record.listing.key]: [154, 150, 150, 130, 130] },
-  };
-  mocks.profile.mockReturnValue(original);
-  const client = await mocks.connect();
-  const searchPets = vi.fn(client.searchPets);
-  const searchPetGear = vi.fn();
-  mocks.connect.mockResolvedValue({ ...client, searchPets, searchPetGear });
+it.each([false, true])("旧查价批次保留历史，拒绝继续或重试（重试 %s）", async (retry) => {
+  const { AnalysisStore } = await import("./store");
+  const store = new AnalysisStore(crawl.db);
+  const legacy = createProfile("legacy", undefined, true, true);
+  const id = store.createRun("codex", "model", true, legacy, true);
+  crawl.db.prepare("UPDATE analysis_runs SET status='paused' WHERE id=?").run(id);
+  const before = store.run(id);
   const controller = await import("./controller");
-  const run = (await controller.startAnalysis(
-    "codex",
-    false,
-    false,
-    undefined,
-    1,
-    undefined,
-    true,
-  ))!;
-  await vi.waitFor(() => expect(analyze).toHaveBeenCalledOnce());
-  const frozen = JSON.parse(
-    String(
-      crawl.db.prepare("SELECT profile_json FROM analysis_runs WHERE id=?").get(run.id)!
-        .profile_json,
-    ),
-  );
-  expect(frozen).toMatchObject({ equipmentSearch: true, petSearch: false, petGearSearch: false });
-  expect(frozen.ascendedSchoolFormulaConfirmations).toEqual(
-    original.ascendedSchoolFormulaConfirmations,
-  );
-  expect(frozen.hash).toBe(createProfile(original.template, original.settings, true, false).hash);
-  expect(mocks.profile()).toBe(original);
-  expect(original.petSearch).toBe(true);
-  expect(searchPets).not.toHaveBeenCalled();
-  expect(searchPetGear).not.toHaveBeenCalled();
-  await controller.pauseAnalysis(run.id);
-  await controller.resumeAnalysis(run.id);
-  await vi.waitFor(() => expect(analyze).toHaveBeenCalledTimes(2));
-  expect(searchPets).not.toHaveBeenCalled();
-  expect(searchPetGear).not.toHaveBeenCalled();
-  expect(
-    JSON.parse(
-      String(
-        crawl.db.prepare("SELECT profile_json FROM analysis_runs WHERE id=?").get(run.id)!
-          .profile_json,
-      ),
-    ),
-  ).toEqual(frozen);
+  expect(before?.legacyPricing).toBe(true);
+  await expect(controller.resumeAnalysis(id, retry)).rejects.toThrow("旧查价批次仅供查看");
+  expect(store.run(id)).toEqual(before);
+  expect(mocks.connect).not.toHaveBeenCalled();
 });
 
 it("有限批次经controller恢复也只核验本批次区服，冻结行情不裁剪", async () => {
@@ -585,21 +526,86 @@ it("有限批次经controller恢复也只核验本批次区服，冻结行情不
   ).toBe(frozen);
 });
 
-it("已有普通批次时不能静默把只查装备请求当作已生效", async () => {
-  const { record, analyze } = captureFixture();
-  crawl.save(record.listing, record.detail!);
-  const controller = await import("./controller");
-  const run = (await controller.startAnalysis("codex"))!;
-  await vi.waitFor(() => expect(analyze).toHaveBeenCalledOnce());
-  await expect(
-    controller.startAnalysis("codex", false, false, undefined, 1, undefined, true),
-  ).rejects.toThrow("当前运行批次不是只查装备");
-  const frozen = JSON.parse(
-    String(
-      crawl.db.prepare("SELECT profile_json FROM analysis_runs WHERE id=?").get(run.id)!
-        .profile_json,
-    ),
-  );
-  expect(frozen.petSearch).toBe(true);
-  expect(crawl.db.prepare("SELECT count(*) n FROM analysis_runs").get()!.n).toBe(1);
+describe("随采集自动分析", () => {
+  it("等到首个完整角色再分析，重复启动和保存不重复派单，手动暂停后不重启", async () => {
+    const { record, analyze } = captureFixture();
+    crawl.clear();
+    crawl.observe(record.listing);
+    const controller = await import("./controller");
+    await controller.startAnalysisForCapture();
+    expect(controller.captureAnalysisStatus()).toBe("waiting_capture");
+    expect(mocks.connect).toHaveBeenCalledWith("codex", undefined);
+    await controller.startAnalysisForCapture();
+    expect(analyze).not.toHaveBeenCalled();
+    crawl.save(record.listing, record.detail!);
+    expect(controller.appendCapturedAnalysis()).toBe(1);
+    expect(controller.appendCapturedAnalysis()).toBe(0);
+    await vi.waitFor(() => expect(analyze).toHaveBeenCalledOnce(), { timeout: 2500 });
+    expect(controller.captureAnalysisStatus()).toBe("running");
+    await controller.pauseAnalysis();
+    expect(controller.captureAnalysisStatus()).toBe("paused");
+    expect(controller.appendCapturedAnalysis()).toBe(0);
+    expect(mocks.connect).toHaveBeenCalledOnce();
+    expect(mocks.stopCrawl).not.toHaveBeenCalled();
+  });
+
+  it("沿用最近普通裸号批次的服务、模型和并发数，忽略试分析与旧查价批次", async () => {
+    captureFixture();
+    const { AnalysisStore } = await import("./store");
+    const store = new AnalysisStore(crawl.db);
+    const bare = createProfile("bare", undefined, false);
+    const legacy = createProfile("legacy", undefined, true);
+    store.createRun("deepseek", "test-model", false, bare, false, 1, undefined, 3);
+    store.createRun("codex", "sample", true, bare, true);
+    store.createRun("codex", "legacy", false, legacy);
+    crawl.db.exec("UPDATE analysis_runs SET status='paused'");
+    const controller = await import("./controller");
+    await controller.startAnalysisForCapture();
+    expect(mocks.connect).toHaveBeenCalledWith("deepseek", "test-model");
+    expect(controller.analysisProgress({}).activeRun).toMatchObject({
+      provider: "deepseek",
+      model: "test-model",
+      concurrency: 3,
+      legacyPricing: false,
+    });
+  });
+
+  it("准备期间手动或重复启动都不会新增批次，暂停后即使连接完成也不派单", async () => {
+    const { analyze } = captureFixture();
+    let release!: () => void;
+    mocks.connect.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return { model: "test-model", analyze };
+    });
+    const controller = await import("./controller");
+    const pending = controller.startAnalysisForCapture();
+    await vi.waitFor(() => expect(mocks.connect).toHaveBeenCalledOnce());
+    expect(controller.isAnalyzing()).toBe(true);
+    expect(controller.captureAnalysisStatus()).toBe("starting");
+    await controller.startAnalysisForCapture();
+    await expect(controller.startAnalysis("codex")).rejects.toThrow("正在启动");
+    await controller.pauseAnalysis();
+    release();
+    await pending;
+    expect(controller.isAnalyzing()).toBe(false);
+    expect(controller.captureAnalysisStatus()).toBeUndefined();
+    expect(mocks.connect).toHaveBeenCalledOnce();
+    expect(analyze).not.toHaveBeenCalled();
+    expect(crawl.db.prepare("SELECT count(*) AS n FROM analysis_runs").get()?.n).toBe(0);
+  });
+
+  it("自动连接失败不反复尝试，手动开始后恢复状态", async () => {
+    captureFixture();
+    mocks.connect.mockRejectedValueOnce(new Error("请登录"));
+    const controller = await import("./controller");
+    await expect(controller.startAnalysisForCapture()).rejects.toThrow("请登录");
+    expect(controller.captureAnalysisStatus()).toBe("failed");
+    expect(controller.appendCapturedAnalysis()).toBe(0);
+    expect(mocks.connect).toHaveBeenCalledOnce();
+    await controller.startAnalysis("codex");
+    expect(controller.captureAnalysisStatus()).toBe("running");
+    expect(controller.analysisProgress({}).autoStartFailed).toBe(false);
+  });
 });

@@ -51,9 +51,7 @@ test("估值页面：纯挂牌差价、装备搜索依据、缺项与历史购�
   );
   let legacyView = false;
   let rangeView = false;
-  let searchingView = false;
   let incompleteSearchView: "pending" | "read_failed" | undefined;
-  let searchPhase: "equipment_search" | "pet_search" = "equipment_search";
   const displayed = (valuation: ValuationResult | undefined, key: string) => {
     if (!valuation) return valuation;
     if (legacyView) {
@@ -182,19 +180,6 @@ test("估值页面：纯挂牌差价、装备搜索依据、缺项与历史购�
             });
             body = {
               ...overview,
-              ...(searchingView && overview.run
-                ? {
-                    run: { ...overview.run, status: "running", completed: 2, queued: 1 },
-                    activeRun: {
-                      ...overview.run,
-                      status: "running",
-                      completed: 2,
-                      queued: 1,
-                      current: "角色b",
-                      phase: searchPhase,
-                    },
-                  }
-                : {}),
               results: {
                 ...overview.results,
                 items: overview.results.items.map((entry) => ({
@@ -281,7 +266,8 @@ test("估值页面：纯挂牌差价、装备搜索依据、缺项与历史购�
     const settings = page.getByRole("dialog", { name: "估值与挂牌比较设置" });
     await expect(settings.getByLabel("最高买入系数 b", { exact: true })).not.toBeVisible();
     await expect(settings.getByLabel("全部额外成本 F（元）", { exact: true })).not.toBeVisible();
-    await expect(settings).toContainText("装备总开关：已关闭，仅分析裸号。");
+    await expect(settings).toContainText("仅分析裸号，按角色所在区服匹配金价和热度");
+    await expect(settings.getByText(/装备总开关|本轮查价范围|普通装备默认参考价/)).toHaveCount(0);
     await settings.getByText("全服行情：自动匹配每件商品的区服", { exact: true }).click();
     await expect(settings.getByLabel("热度排名 r", { exact: true })).toHaveValue("13");
     await expect(settings.getByLabel("金价 G（元）", { exact: true })).toHaveValue("218.29");
@@ -296,7 +282,7 @@ test("估值页面：纯挂牌差价、装备搜索依据、缺项与历史购�
     await settings.getByRole("button", { name: "保存设置", exact: true }).click();
     await expect(settings).not.toBeVisible();
     await expect(
-      page.getByText("设置已保存。下次分析将更新受影响的商品，已有结果保留。"),
+      page.getByText("设置已保存。下次分析将按新条件判断，复用仍然有效的估值，历史结果保留。"),
     ).toBeVisible();
     expect(calls).toBe(0);
     expect(profile.settings).toMatchObject({ b: 0.8, extraCost: null });
@@ -545,14 +531,6 @@ test("估值页面：纯挂牌差价、装备搜索依据、缺项与历史购�
     ).toBe(true);
     await buyResult.screenshot({ path: testInfo.outputPath("equipment-pricing-mobile.png") });
     await buyResult.getByRole("button", { name: "关闭分析详情" }).click();
-    searchingView = true;
-    await page.reload();
-    await expect(page.getByText("正在联网查装备价格 · 角色b", { exact: true })).toBeVisible();
-    await expect(page.getByRole("button", { name: "正在查价…", exact: true })).toBeDisabled();
-    searchPhase = "pet_search";
-    await page.reload();
-    await expect(page.getByText("正在联网查宝宝价格 · 角色b", { exact: true })).toBeVisible();
-    searchingView = false;
     for (const [state, label] of [
       ["pending", "查价未完成，继续时重试"],
       ["read_failed", "详情读取失败，需重试"],

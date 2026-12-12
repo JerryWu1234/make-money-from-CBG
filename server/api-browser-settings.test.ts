@@ -16,7 +16,6 @@ const mocks = vi.hoisted(() => ({
   startCrawl: vi.fn(),
   startAnalysis: vi.fn(),
   openCbg: vi.fn(),
-  checkEquipment: vi.fn(),
   disableScanSchedule: vi.fn(),
   record: vi.fn(),
   crawlDatabase: vi.fn(),
@@ -30,13 +29,19 @@ vi.mock("./official-access", () => ({
   openOfficialRecovery: mocks.openOfficialRecovery,
   recoverOfficialAccess: mocks.recoverOfficialAccess,
 }));
+vi.mock("./browser-settings", async (original) => ({
+  ...(await original<typeof import("./browser-settings")>()),
+  browserSettings: () => ({ mode: "dedicated", accessAdapter: "playwright" }),
+}));
 vi.mock("./session", () => mocks);
+vi.mock("../native/cbg-access/installation.mjs", () => ({
+  createInstaller: () => ({ inspect: () => ({ state: "missing" }) }),
+}));
 vi.mock("./cbg", () => mocks);
 vi.mock("./browser", () => mocks);
 vi.mock("./crawler/controller", () => mocks);
 vi.mock("./crawler/schedule", () => mocks);
 vi.mock("./analysis/controller", () => mocks);
-vi.mock("./analysis/equipment-check", () => mocks);
 vi.mock("./diagnostics", () => ({ diagnostics: { record: mocks.record } }));
 
 function request(pathname: string, method = "GET", body: Record<string, unknown> = {}) {
@@ -70,6 +75,7 @@ beforeEach(async () => {
   vi.resetModules();
   const { browserControl } = await import("./browser-settings");
   browserControl.pending = 0;
+  browserControl.analysisPending = 0;
   browserControl.changing = false;
   mocks.browserSessionSettings.mockReturnValue({
     mode: "dedicated",
@@ -307,7 +313,8 @@ it.each([
   "/api/browser/open",
   "/api/crawl/start",
   "/api/analysis/start",
-  "/api/analysis/equipment/check",
+  "/api/analysis/resume",
+  "/api/analysis/retry",
 ])("模式切换锁阻止 %s 启动，并在拒绝后释放 pending", async (pathname) => {
   const { browserControl } = await import("./browser-settings");
   browserControl.changing = true;
@@ -318,7 +325,7 @@ it.each([
     expect(mocks.openCbg).not.toHaveBeenCalled();
     expect(mocks.startCrawl).not.toHaveBeenCalled();
     expect(mocks.startAnalysis).not.toHaveBeenCalled();
-    expect(mocks.checkEquipment).not.toHaveBeenCalled();
+    expect(browserControl.analysisPending).toBe(0);
     expect(mocks.getBrowser).not.toHaveBeenCalled();
   } finally {
     browserControl.changing = false;
@@ -389,6 +396,23 @@ describe("扩展安装面板的本机边界", () => {
     req.headers["content-type"] = "application/json";
     return req;
   };
+  it("分析启动请求处理期间锁定扩展设置，请求结束后解除", async () => {
+    const { browserControl } = await import("./browser-settings");
+    const busy = async () => {
+      const req = request(endpoint);
+      req.headers["x-cbg-setup"] = "1";
+      const res = await invoke(req);
+      expect(res.statusCode).toBe(200);
+      return JSON.parse(res.end.mock.calls[0][0]).busy;
+    };
+    browserControl.analysisPending = 1;
+    try {
+      expect(await busy()).toBe(true);
+    } finally {
+      browserControl.analysisPending = 0;
+    }
+    expect(await busy()).toBe(false);
+  });
   it("拒绝跨站、缺少来源、外部主机名和普通表单", async () => {
     expect((await invoke(request(endpoint))).statusCode).toBe(403);
     for (const headers of [

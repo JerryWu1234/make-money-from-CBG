@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   crawl: vi.fn(),
   current: vi.fn(),
   enqueue: vi.fn(),
+  autoStart: vi.fn(),
   getBrowser: vi.fn(),
   headRefresh: vi.fn(),
   roleTraining: vi.fn(),
@@ -52,7 +53,10 @@ vi.mock("./source", () => ({
   },
 }));
 vi.mock("./access-guard", () => ({ watchCrawlAccess: mocks.watchLogin }));
-vi.mock("../analysis/controller", () => ({ appendCapturedAnalysis: mocks.enqueue }));
+vi.mock("../analysis/controller", () => ({
+  startAnalysisForCapture: mocks.autoStart,
+  appendCapturedAnalysis: mocks.enqueue,
+}));
 vi.mock("../diagnostics", () => ({ diagnostics: { record: vi.fn() }, watchWorkPage: vi.fn() }));
 
 vi.mock("../browser-settings", () => ({
@@ -86,6 +90,7 @@ it.each(["manual", "scheduled"] as const)("%s 启动将已保存的刷新配置�
   initial = controller;
   const result = await controller.startCrawl(origin);
   await result.activity!.completion;
+  await vi.waitFor(() => expect(mocks.autoStart).toHaveBeenCalledOnce());
   expect(mocks.sourceOptions).toMatchObject({ openFromList: true, detailPage: mocks.listPage });
   expect(mocks.detailPage.setDefaultTimeout).not.toHaveBeenCalled();
   expect(mocks.crawl.mock.calls[0][4]).toMatchObject({
@@ -148,6 +153,7 @@ it("浏览器检查期间开始关停，不会在检查返回后启动采集", a
   await expect(controller.startCrawl()).rejects.toThrow("正在关闭");
   expect(mocks.crawl).not.toHaveBeenCalled();
   expect(mocks.acquire).not.toHaveBeenCalled();
+  expect(mocks.autoStart).not.toHaveBeenCalled();
 });
 
 it.each(["login", "verification", "busy"] as const)(
@@ -323,6 +329,7 @@ it("模块重载保留采集进度、同一个在途任务和暂停控制器，�
   expect(reloaded.crawlStatus()).toMatchObject({ running: true, page: 8, totalSaved: 42 });
   expect(reloaded.crawlActivity()).toBe(started.activity);
   expect(await reloaded.startCrawl()).toMatchObject({ started: false, activity: started.activity });
+  await vi.waitFor(() => expect(mocks.autoStart).toHaveBeenCalledOnce());
   expect(mocks.acquire).toHaveBeenCalledOnce();
   expect(mocks.createStore).toHaveBeenCalledOnce();
   const lease = started.activity!.lease!;
@@ -373,4 +380,15 @@ it("完成后的状态不会因模块重载回到初始页", async () => {
     key: "1:latest",
     collectedAt: "2026-10-25T05:00:20.000Z",
   });
+});
+
+it("自动分析启动失败不影响采集完成", async () => {
+  mocks.autoStart.mockRejectedValueOnce(new Error("AI 未登录"));
+  mocks.crawl.mockResolvedValueOnce(undefined);
+  initial = await import("./controller");
+  const started = await initial.startCrawl();
+  expect(started.started).toBe(true);
+  await expect(started.activity!.completion).resolves.toMatchObject({ running: false });
+  await vi.waitFor(() => expect(mocks.autoStart).toHaveBeenCalledOnce());
+  expect(mocks.crawl).toHaveBeenCalledOnce();
 });

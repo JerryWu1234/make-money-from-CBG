@@ -5,11 +5,11 @@ import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 const mocks = vi.hoisted(() => ({
   isCrawling: vi.fn(),
+  crawlStatus: vi.fn(),
+  captureAnalysisStatus: vi.fn(),
   clearCrawl: vi.fn(),
   startCrawl: vi.fn(),
   stopCrawl: vi.fn(),
-  equipmentAnalysisSettings: vi.fn(),
-  setEquipmentAnalysis: vi.fn(),
   disableScanSchedule: vi.fn(),
   scanScheduleStatus: vi.fn(),
   enableScanSchedule: vi.fn(),
@@ -19,10 +19,6 @@ const mocks = vi.hoisted(() => ({
   analysisControllerImported: vi.fn(),
   resumeAnalysis: vi.fn(),
   prepareAnalysisClient: vi.fn(),
-  checkEquipment: vi.fn(),
-  checkPet: vi.fn(),
-  checkPetGear: vi.fn(),
-  equipmentCheckImported: vi.fn(),
   startAnalysis: vi.fn(),
   confirmSchoolFormula: vi.fn(),
   analysisOverview: vi.fn(),
@@ -49,9 +45,6 @@ vi.mock("./analysis/controller", () => ({
   analysisOverviewAsync: mocks.analysisOverview,
 }));
 vi.mock("./ai-connection", () => mocks);
-vi.mock("./analysis/equipment-check", () => mocks);
-vi.mock("./analysis/pet-check", () => mocks);
-vi.mock("./analysis/pet-gear-check", () => mocks);
 vi.mock("./diagnostics", () => ({ diagnostics: { record: mocks.record } }));
 
 function request(pathname: string, body: Record<string, unknown> = {}) {
@@ -78,10 +71,6 @@ beforeEach(() => {
   vi.doMock("./analysis/controller", () => {
     mocks.analysisControllerImported();
     return { ...mocks, analysisOverviewAsync: mocks.analysisOverview };
-  });
-  vi.doMock("./analysis/equipment-check", () => {
-    mocks.equipmentCheckImported();
-    return mocks;
   });
   mocks.isCrawling.mockReturnValue(false);
   mocks.accessRead.mockReturnValue({ state: "ready", revision: 0 });
@@ -293,26 +282,23 @@ describe("关键操作请求日志", () => {
   });
 });
 
-it("首页装备开关读写不启动采集、登录或分析", async () => {
-  const { apiMiddleware } = await import("./api");
-  mocks.equipmentAnalysisSettings.mockReturnValue({ analyzeEquipment: false });
-  const read = request("/api/crawl/settings");
-  read.method = "GET";
+it.each([
+  ["/api/crawl/settings", "GET"],
+  ["/api/crawl/settings/save", "POST"],
+  ["/api/analysis/equipment/check", "POST"],
+  ["/api/analysis/pet/check", "POST"],
+  ["/api/analysis/pet-gear/check", "POST"],
+])("旧查价入口 %s 已下线，不加载分析、采集或浏览器", async (path, method) => {
+  const req = request(path, { analyzeEquipment: true });
+  req.method = method;
   const res = response();
-  await apiMiddleware(read, res, vi.fn());
-  expect(JSON.parse(res.end.mock.calls[0][0])).toEqual({ analyzeEquipment: false });
-  mocks.setEquipmentAnalysis.mockReturnValue({ analyzeEquipment: true });
-  const saved = response();
-  await apiMiddleware(
-    request("/api/crawl/settings/save", { analyzeEquipment: true }),
-    saved,
-    vi.fn(),
-  );
-  expect(mocks.setEquipmentAnalysis).toHaveBeenCalledWith(true);
-  expect(JSON.parse(saved.end.mock.calls[0][0])).toEqual({ analyzeEquipment: true });
-  expect(mocks.startCrawl).not.toHaveBeenCalled();
-  expect(mocks.startAnalysis).not.toHaveBeenCalled();
+  await (await import("./api")).apiMiddleware(req, res, vi.fn());
+  expect(res.statusCode).toBe(410);
+  expect(JSON.parse(res.end.mock.calls[0][0]).error).toContain("已移除");
+  expect(mocks.analysisControllerImported).not.toHaveBeenCalled();
+  expect(mocks.prepareAnalysisClient).not.toHaveBeenCalled();
   expect(mocks.checkCbgStatus).not.toHaveBeenCalled();
+  expect(mocks.startCrawl).not.toHaveBeenCalled();
 });
 
 describe("分析并发设置", () => {
@@ -332,7 +318,6 @@ describe("分析并发设置", () => {
       undefined,
       1,
       undefined,
-      false,
       concurrency ?? 10,
     );
     expect(res.statusCode).toBe(200);
@@ -370,30 +355,6 @@ describe("分析并发设置", () => {
 });
 
 describe("指定商品试分析", () => {
-  it("宝宝装备表单诊断沿用请求取消，不启动AI或分析队列", async () => {
-    const input = { productKey: "941:role", mode: "discover" };
-    const result = { mode: "discover", inventory: { items: [] }, form: { controls: [] } };
-    mocks.checkPetGear.mockResolvedValue(result);
-    const { apiMiddleware } = await import("./api");
-    const res = response();
-    await apiMiddleware(request("/api/analysis/pet-gear/check", input), res, vi.fn());
-    expect(mocks.checkPetGear).toHaveBeenCalledExactlyOnceWith(input, expect.any(AbortSignal));
-    expect(res.end).toHaveBeenCalledWith(JSON.stringify(result));
-    expect(res.listenerCount("close")).toBe(0);
-    expect(mocks.analysisControllerImported).not.toHaveBeenCalled();
-    expect(mocks.startAnalysis).not.toHaveBeenCalled();
-  });
-  it("宝宝单项诊断沿用请求校验，不准备AI或创建分析批次", async () => {
-    const input = { productKey: "941:role", petKey: "召唤兽/孩子:1" };
-    mocks.checkPet.mockResolvedValue({ queries: ["全服"] });
-    const { apiMiddleware } = await import("./api");
-    const res = response();
-    await apiMiddleware(request("/api/analysis/pet/check", input), res, vi.fn());
-    expect(mocks.checkPet.mock.calls[0][0]).toEqual(input);
-    expect(mocks.checkPet.mock.calls[0][1]).toBeInstanceOf(AbortSignal);
-    expect(mocks.startAnalysis).not.toHaveBeenCalled();
-    expect(mocks.prepareAnalysisClient).not.toHaveBeenCalled();
-  });
   it("传递明确商品列表，不替换成列表第一件", async () => {
     const input = { provider: "codex", sample: true, sampleSize: 1, productKeys: ["462:target"] };
     mocks.startAnalysis.mockResolvedValue({ id: "selected-run", total: 1 });
@@ -407,7 +368,6 @@ describe("指定商品试分析", () => {
       undefined,
       1,
       ["462:target"],
-      false,
       10,
     );
     expect(res.statusCode).toBe(200);
@@ -427,124 +387,6 @@ describe("指定商品试分析", () => {
     expect(res.statusCode).toBe(500);
     expect(mocks.startAnalysis).not.toHaveBeenCalled();
   });
-});
-
-describe("指定商品装备查价接口", () => {
-  it("取消监听注册前响应已关闭时，不加载查价服务或分析队列", async () => {
-    const { apiMiddleware } = await import("./api");
-    const res = response();
-    res.destroyed = true;
-    res.emit("close");
-    await apiMiddleware(
-      request("/api/analysis/equipment/check", {
-        productKey: "product-1",
-        equipmentKey: "equipment-2",
-      }),
-      res,
-      vi.fn(),
-    );
-    expect(mocks.equipmentCheckImported).not.toHaveBeenCalled();
-    expect(mocks.checkEquipment).not.toHaveBeenCalled();
-    expect(mocks.analysisControllerImported).not.toHaveBeenCalled();
-    expect(mocks.resumeAnalysis).not.toHaveBeenCalled();
-    expect(mocks.prepareAnalysisClient).not.toHaveBeenCalled();
-    expect(res.listenerCount("close")).toBe(0);
-    expect(res.end).not.toHaveBeenCalled();
-  });
-
-  it("传递指定商品和装备，并直接返回查价结果，不加载分析队列或准备 AI", async () => {
-    const input = { productKey: "product-1", equipmentKey: "equipment-2" };
-    const result = { target: input, candidates: [], issues: [] };
-    mocks.checkEquipment.mockResolvedValue(result);
-    const { apiMiddleware } = await import("./api");
-    const res = response();
-    const next = vi.fn();
-    await apiMiddleware(request("/api/analysis/equipment/check", input), res, next);
-    expect(res.statusCode).toBe(200);
-    expect(res.end).toHaveBeenCalledWith(JSON.stringify(result));
-    expect(mocks.checkEquipment).toHaveBeenCalledExactlyOnceWith(input, expect.any(AbortSignal));
-    expect(mocks.checkEquipment.mock.calls[0][1].aborted).toBe(false);
-    expect(res.listenerCount("close")).toBe(0);
-    expect(next).not.toHaveBeenCalled();
-    expect(mocks.analysisControllerImported).not.toHaveBeenCalled();
-    expect(mocks.resumeAnalysis).not.toHaveBeenCalled();
-    expect(mocks.prepareAnalysisClient).not.toHaveBeenCalled();
-  });
-
-  it("返回查价服务的校验错误，并清除取消监听", async () => {
-    const input = { productKey: "", equipmentKey: "equipment-2" };
-    const error = new Error("productKey 必须是非空字符串，且不超过100字");
-    mocks.checkEquipment.mockRejectedValue(error);
-    const { apiMiddleware } = await import("./api");
-    const res = response();
-    await apiMiddleware(request("/api/analysis/equipment/check", input), res, vi.fn());
-    expect(mocks.checkEquipment).toHaveBeenCalledWith(input, expect.any(AbortSignal));
-    expect(res.statusCode).toBe(500);
-    expect(res.end).toHaveBeenCalledWith(JSON.stringify({ error: error.message }));
-    expect(mocks.record).toHaveBeenCalledWith("api.error", {
-      route: "/api/analysis/equipment/check",
-      error,
-    });
-    expect(res.listenerCount("close")).toBe(0);
-    expect(mocks.analysisControllerImported).not.toHaveBeenCalled();
-    expect(mocks.resumeAnalysis).not.toHaveBeenCalled();
-    expect(mocks.prepareAnalysisClient).not.toHaveBeenCalled();
-  });
-
-  it.each(["resolve", "reject"])(
-    "连接关闭后取消查价，等待清理后 %s，且不写入已销毁响应",
-    async (outcome) => {
-      let begin!: () => void;
-      let finishCleanup!: () => void;
-      let signal!: AbortSignal;
-      const started = new Promise<void>((resolve) => {
-        begin = resolve;
-      });
-      const cleanup = new Promise<void>((resolve) => {
-        finishCleanup = resolve;
-      });
-      mocks.checkEquipment.mockImplementation(async (_input, requestSignal: AbortSignal) => {
-        signal = requestSignal;
-        begin();
-        await cleanup;
-        if (outcome === "reject") throw new Error("查价已取消");
-        return { candidates: [], issues: [] };
-      });
-      const { apiMiddleware } = await import("./api");
-      const res = response();
-      let completed = false;
-      const pending = apiMiddleware(
-        request("/api/analysis/equipment/check", {
-          productKey: "product-1",
-          equipmentKey: "equipment-2",
-        }),
-        res,
-        vi.fn(),
-      ).then(() => {
-        completed = true;
-      });
-      await started;
-      const cancel = res.listeners("close")[0];
-      const removeListener = vi.spyOn(res, "removeListener");
-      expect(signal.aborted).toBe(false);
-      res.destroyed = true;
-      res.emit("close");
-      expect(signal.aborted).toBe(true);
-      expect(completed).toBe(false);
-      expect(res.end).not.toHaveBeenCalled();
-      expect(removeListener).not.toHaveBeenCalledWith("close", cancel);
-
-      finishCleanup();
-      await pending;
-      expect(completed).toBe(true);
-      expect(removeListener).toHaveBeenCalledWith("close", cancel);
-      expect(res.listenerCount("close")).toBe(0);
-      expect(res.end).not.toHaveBeenCalled();
-      expect(mocks.analysisControllerImported).not.toHaveBeenCalled();
-      expect(mocks.resumeAnalysis).not.toHaveBeenCalled();
-      expect(mocks.prepareAnalysisClient).not.toHaveBeenCalled();
-    },
-  );
 });
 
 describe("采集接口与定时计划", () => {
@@ -744,4 +586,20 @@ it("推荐查看接口仅保存标记，读取默认隐藏且支持显示已查�
     );
   }
   expect(mocks.startAnalysis).not.toHaveBeenCalled();
+});
+
+it("轮询采集页只读分析状态，不触发采集或 AI 请求", async () => {
+  mocks.crawlStatus.mockReturnValue({ running: true });
+  mocks.captureAnalysisStatus.mockReturnValue("waiting_capture");
+  const req = request("/api/crawl/status");
+  req.method = "GET";
+  const res = response();
+  await (await import("./api")).apiMiddleware(req, res, vi.fn());
+  expect(JSON.parse(res.end.mock.calls[0][0])).toEqual({
+    running: true,
+    analysis: "waiting_capture",
+  });
+  expect(mocks.startAnalysis).not.toHaveBeenCalled();
+  expect(mocks.startCrawl).not.toHaveBeenCalled();
+  expect(mocks.prepareAnalysisClient).not.toHaveBeenCalled();
 });

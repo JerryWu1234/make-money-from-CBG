@@ -556,7 +556,13 @@ export class AnalysisStore {
               : (nullable(row.phase) as AnalysisRun["phase"]),
           ...(profile
             ? {
+                legacyPricing: !!(
+                  profile.equipmentSearch ||
+                  profile.petSearch ||
+                  profile.petGearSearch
+                ),
                 profileHash: profile.hash,
+                configurationHash: profile.configurationHash,
                 marketExpired: automaticMarketExpired(
                   finiteServers
                     ? {
@@ -572,6 +578,35 @@ export class AnalysisStore {
             : {}),
         }
       : null;
+  }
+  // The crawl panel polls frequently. Avoid loading frozen prompts or counting the entire queue.
+  captureStatus(id: string) {
+    const row = this.db
+      .prepare(`SELECT CASE
+      WHEN status='running' AND follow_capture='1'
+        AND NOT EXISTS(SELECT 1 FROM analysis_tasks t WHERE t.run_id=r.id AND t.status='running')
+        AND NOT EXISTS(SELECT 1 FROM analysis_tasks t JOIN listings l ON l.key=t.listing_key
+          WHERE t.run_id=r.id AND t.status='queued' AND l.status='complete' AND l.detail_json IS NOT NULL)
+      THEN 'waiting_capture' ELSE status END AS state FROM analysis_runs r WHERE id=?`)
+      .get(id);
+    return row?.state as AnalysisRun["status"] | "waiting_capture" | undefined;
+  }
+  lastContinuousSettings() {
+    const row = this.db
+      .prepare(`SELECT provider, model, concurrency FROM analysis_runs
+      WHERE follow_capture='1'
+        AND json_extract(profile_json, '$.equipmentSearch') IS NOT 1
+        AND json_extract(profile_json, '$.petSearch') IS NOT 1
+        AND json_extract(profile_json, '$.petGearSearch') IS NOT 1
+      ORDER BY created_at DESC, rowid DESC LIMIT 1`)
+      .get();
+    return row
+      ? {
+          provider: String(row.provider) as AiProvider,
+          model: String(row.model),
+          concurrency: Number(row.concurrency || DEFAULT_ANALYSIS_CONCURRENCY),
+        }
+      : undefined;
   }
   activeRun() {
     const row = this.db

@@ -36,6 +36,7 @@ async function occupied() {
   return () =>
     browserControl.changing ||
     browserControl.pending > 0 ||
+    browserControl.analysisPending > 0 ||
     workflow.isBrowserWorkflowRunning() ||
     crawl.isCrawling() ||
     analysis.isAnalyzing() ||

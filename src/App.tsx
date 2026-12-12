@@ -280,7 +280,7 @@ export function App() {
               ) : (
                 <>
                   {result?.workPagesVisible
-                    ? "已开启操作过程显示，可在 Chrome 窗口实时查看查询、采集和网页查价过程。"
+                    ? "已开启操作过程显示，可在 Chrome 窗口实时查看角色查询和采集过程。"
                     : browserMode === "dedicated"
                       ? "查询在项目专用浏览器中运行，本页显示二维码、进度与查询结果。"
                       : "藏宝阁在隐藏工作页中运行，本页显示二维码、进度与查询结果。"}
@@ -371,6 +371,7 @@ export function App() {
         </div>
 
         <CrawlPanel
+          nativeMode={nativeMode}
           ready={
             !browserSettingsBusy &&
             result?.isLoggedIn === true &&

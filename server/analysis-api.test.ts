@@ -42,24 +42,15 @@ function response() {
 }
 beforeEach(() => vi.resetAllMocks());
 describe("商品分析 HTTP 链路", () => {
-  it("只查装备的启动选项必须是布尔值并传入批次", async () => {
+  it("旧版只查装备请求直接拒绝，不启动AI", async () => {
     const { apiMiddleware } = await import("./api");
+    const retired = response();
     await apiMiddleware(
       request("/api/analysis/start", { provider: "codex", equipmentOnly: true }),
-      response() as unknown as ServerResponse,
+      retired as unknown as ServerResponse,
       vi.fn(),
     );
-    expect(mocks.startAnalysis).toHaveBeenCalledWith(
-      "codex",
-      false,
-      false,
-      undefined,
-      1,
-      undefined,
-      true,
-      10,
-    );
-    mocks.startAnalysis.mockClear();
+    expect(retired.statusCode).toBe(410);
     for (const equipmentOnly of ["true", 1, null, {}]) {
       const invalid = response();
       await apiMiddleware(
@@ -110,7 +101,6 @@ describe("商品分析 HTTP 链路", () => {
       undefined,
       1,
       undefined,
-      false,
       10,
     );
   });
@@ -131,7 +121,6 @@ describe("商品分析 HTTP 链路", () => {
       undefined,
       1,
       undefined,
-      false,
       10,
     );
     await apiMiddleware(
@@ -186,7 +175,6 @@ describe("商品分析 HTTP 链路", () => {
       "other-model",
       1,
       undefined,
-      false,
       10,
     );
     mocks.startAnalysis.mockClear();
@@ -218,7 +206,6 @@ describe("商品分析 HTTP 链路", () => {
       "gpt-6-luna",
       3,
       undefined,
-      false,
       10,
     );
     mocks.startAnalysis.mockClear();

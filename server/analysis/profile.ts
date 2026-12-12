@@ -232,6 +232,12 @@ function savedConditionRules(value: unknown): unknown {
   delete node.rule;
   return node;
 }
+// Old preferences must not reactivate asset searches. Keep frozen run profiles intact
+// so historical valuations can still be interpreted under their original scope.
+function bareRoleSettings(input: unknown = DEFAULT_SETTINGS): ValuationSettings {
+  const settings = normalizeSettings(input);
+  return { ...settings, analyzeEquipment: false, pricingScope: "all" };
+}
 export function loadProfile(
   db: DatabaseSync,
   file = PROMPT_FILE,
@@ -256,7 +262,7 @@ export function loadProfile(
       : stored || DEFAULT_SETTINGS;
   // Historical views retain market identity; execution requires fresh data by default.
   const market = marketServers(db, Date.now(), options.allowExpiredMarket);
-  const normalized = normalizeSettings({
+  const normalized = bareRoleSettings({
     ...settings,
     ...(settings.conditions ? { conditions: savedConditionRules(settings.conditions) } : {}),
   });
@@ -302,7 +308,7 @@ export function saveProfile(db: DatabaseSync, input: unknown, file = PROMPT_FILE
   const value = input as Record<string, unknown>;
   if (typeof value.template !== "string" || typeof value.baseHash !== "string")
     throw new Error("请先读取完整分析设置");
-  const next = createProfile(value.template, value.settings);
+  const next = createProfile(value.template, bareRoleSettings(value.settings));
   initialize(db);
   db.exec("BEGIN IMMEDIATE");
   let previous = "";

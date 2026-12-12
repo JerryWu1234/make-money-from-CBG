@@ -369,7 +369,7 @@ export function AiConnectionControl({
           </select>
           <small>
             {provider === "codex"
-              ? "默认使用 Luna · Fast；裸号核对使用低推理强度，含资产分析使用 Max。手动选择的模型用于下次分析。"
+              ? "默认使用 Luna · Fast，裸号核对使用低推理强度。手动选择的模型用于下次分析。"
               : "默认沿用当前配置；手动选择的模型用于下次分析。"}
           </small>
         </div>
@@ -421,7 +421,7 @@ export function AiConnectionControl({
             连接设置
           </button>
         </div>
-        <small>按本次分析范围提交资料；完整采集原文留档，按配置并发处理，每件结果独立保存。</small>
+        <small>仅分析裸号。完整采集原文留档，每件结果独立保存。</small>
       </div>
       {step && (
         <div className="analysis-overlay">

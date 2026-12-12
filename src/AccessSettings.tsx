@@ -156,7 +156,7 @@ export function AccessSettings() {
             </p>
           )}
           <p>
-            所有采集与官网查价共享一个交互槽；离线分析继续运行。当前最小动作间隔{" "}
+            官网操作依次执行，裸号分析可同时运行。当前最小动作间隔{" "}
             {state.policy.minIntervalMs / 1000} 秒，每 {state.policy.windowMs / 1000} 秒最多{" "}
             {state.policy.maxActionsPerWindow} 个动作。
           </p>

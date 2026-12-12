@@ -105,9 +105,15 @@ export const saveBrowserSettings = (
 // Count requests until their business promises settle, including after HTTP disconnects.
 const controlKey = Symbol.for("cbg.browser-control.v1");
 const runtime = globalThis as typeof globalThis & {
-  [controlKey]?: { changing: boolean; pending: number };
+  [controlKey]?: { changing: boolean; pending: number; analysisPending: number };
 };
-export const browserControl = (runtime[controlKey] ??= { changing: false, pending: 0 });
+export const browserControl = (runtime[controlKey] ??= {
+  changing: false,
+  pending: 0,
+  analysisPending: 0,
+});
+// An in-process reload can retain the previous control object.
+browserControl.analysisPending ??= 0;
 
 export function browserBusyError(message = "浏览器正在切换，请稍后重试") {
   return Object.assign(new Error(message), { name: "BrowserSessionBusyError" });

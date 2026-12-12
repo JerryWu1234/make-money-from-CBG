@@ -86,7 +86,9 @@ export type AnalysisRun = {
     | "analysis"
     | "waiting_capture"
     | null;
+  legacyPricing?: boolean;
   profileHash?: string;
+  configurationHash?: string;
   marketExpired?: boolean;
   calculationVersion?: string;
 };
@@ -136,6 +138,8 @@ export type AnalysisResultItem = {
   result: ProductAnalysis;
 };
 export type AnalysisOverview = {
+  preparing?: boolean;
+  autoStartFailed?: boolean;
   rankingDeferred?: boolean;
   captureTasks?: { total: number; pending: number; failed: number };
   captureActivity?: Pick<CrawlStatus, "running" | "phase"> & {
@@ -144,6 +148,7 @@ export type AnalysisOverview = {
   profile?: Pick<
     AnalysisProfile,
     | "hash"
+    | "configurationHash"
     | "version"
     | "promptHash"
     | "calculationCompatible"
@@ -184,7 +189,14 @@ export type AnalysisOverview = {
 };
 export type AnalysisProgress = Pick<
   AnalysisOverview,
-  "counts" | "captureTasks" | "run" | "activeRun" | "captureActivity" | "profile"
+  | "preparing"
+  | "autoStartFailed"
+  | "counts"
+  | "captureTasks"
+  | "run"
+  | "activeRun"
+  | "captureActivity"
+  | "profile"
 >;
 export type AnalysisDetail = {
   assetCounts?: CapturedAssetCounts | null;

@@ -16,7 +16,6 @@ import {
   type SavedRoleRecord,
 } from "./types";
 import { diagnostics, watchWorkPage } from "../diagnostics";
-import { loadProfile, saveProfile } from "../analysis/profile";
 import { assertServiceOpen } from "../service-lifecycle";
 import { showBrowserWorkPages } from "../config";
 import { BrowserConnectionError, browserConnectionFailure } from "../browser-connection";
@@ -70,6 +69,22 @@ export interface CrawlStartResult {
   started: boolean;
   activity: ActiveCrawl | null;
 }
+let analysisController: Promise<typeof import("../analysis/controller")> | undefined;
+function notifyCapturedAnalysis() {
+  void analysisController
+    ?.then((analysis) => analysis.appendCapturedAnalysis())
+    .catch((error: unknown) => diagnostics.record("analysis.capture_enqueue_failed", { error }));
+}
+
+function publishCrawl(activity: ActiveCrawl): CrawlStartResult {
+  cache.activeRun = activity;
+  // Only a new crawl may start analysis. Save notifications must respect a manual pause.
+  analysisController = import("../analysis/controller");
+  void analysisController
+    .then((analysis) => analysis.startAnalysisForCapture())
+    .catch((error: unknown) => diagnostics.record("analysis.capture_start_failed", { error }));
+  return { status: crawlStatus(), started: true, activity };
+}
 export function crawlStatus() {
   return {
     ...cache.status,
@@ -110,19 +125,6 @@ export function crawlDatabase() {
 }
 export function captureRetryItems(keys?: string[]) {
   return store().retryItems(keys);
-}
-export function equipmentAnalysisSettings() {
-  return { analyzeEquipment: loadProfile(store().db).settings.analyzeEquipment === true };
-}
-export function setEquipmentAnalysis(value: unknown) {
-  if (typeof value !== "boolean") throw new Error("装备分析开关无效");
-  const profile = loadProfile(store().db);
-  saveProfile(store().db, {
-    template: profile.template,
-    baseHash: profile.hash,
-    settings: { ...profile.settings, analyzeEquipment: value },
-  });
-  return equipmentAnalysisSettings();
 }
 export function savedRecords(
   page: number,
@@ -331,13 +333,7 @@ export async function startCrawl(
               cache.status = { ...cache.status, phase: "paused", message: limit.message };
               control.abort(limit);
             }
-            if (captured) {
-              void import("../analysis/controller")
-                .then((analysis) => analysis.appendCapturedAnalysis())
-                .catch((error: unknown) =>
-                  diagnostics.record("analysis.capture_enqueue_failed", { error }),
-                );
-            }
+            if (captured) notifyCapturedAnalysis();
           },
           { ...options, watch: options.watch ?? !options.backfillOnly },
         ),
@@ -404,8 +400,7 @@ export async function startCrawl(
       cache.activeRun = null;
     });
   const activity = { origin, startedAt: started, completion, lease: crawlLease };
-  cache.activeRun = activity;
-  return { status: crawlStatus(), started: true, activity };
+  return publishCrawl(activity);
 }
 
 async function startNativeCrawl(
@@ -516,13 +511,7 @@ async function startNativeCrawl(
             cache.status = { ...cache.status, ...update };
             const failure = failureBudget?.(update);
             if (failure && !control.signal.aborted) control.abort(failure);
-            if (captured) {
-              void import("../analysis/controller")
-                .then((analysis) => analysis.appendCapturedAnalysis())
-                .catch((error: unknown) =>
-                  diagnostics.record("analysis.capture_enqueue_failed", { error }),
-                );
-            }
+            if (captured) notifyCapturedAnalysis();
           },
           { ...options, concurrency: 1, watch },
         ),
@@ -560,6 +549,5 @@ async function startNativeCrawl(
     })
     .then(() => crawlStatus());
   const activity = { origin, startedAt, completion, lease: crawlLease };
-  cache.activeRun = activity;
-  return { status: crawlStatus(), started: true, activity };
+  return publishCrawl(activity);
 }

@@ -1078,8 +1078,14 @@ body {
   border-radius: 8px;
   background: var(--surface-muted);
 }
-.crawl-options .equipment-analysis-toggle {
-  margin-top: 0;
+.crawl-options a {
+  color: var(--accent-color);
+  font-size: 13px;
+  width: fit-content;
+}
+.crawl-options summary {
+  font-size: 13px;
+  cursor: pointer;
 }
 .crawl-settings .status-note {
   font-size: 12px;

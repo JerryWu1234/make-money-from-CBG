@@ -123,7 +123,7 @@ export function AnalysisPreview() {
   const operation = useRef(false);
   const run = data?.run;
   const active = data?.activeRun;
-  const running = !!active;
+  const running = !!active || !!data?.preparing;
   const waitingForRoles = active?.phase === "waiting_capture";
   const cooling = !!active?.rateLimit && active.rateLimit.retryAt > Date.now();
   const waitingDetail = data?.captureTasks?.total ?? data?.counts.waitingDetail ?? 0;
@@ -137,16 +137,6 @@ export function AnalysisPreview() {
       : `${pendingDetail} 件待采或采集中 · ${failedDetail} 件采集失败待重试`;
   const captureStopped =
     !capture?.running && (capture?.phase === "error" || capture?.phase === "paused");
-  const searchingEquipment =
-    active?.phase === "equipment_search" ||
-    active?.phase === "pet_search" ||
-    active?.phase === "pet_gear_search";
-  const searchAsset =
-    active?.phase === "pet_gear_search"
-      ? "宝宝装备"
-      : active?.phase === "pet_search"
-        ? "宝宝"
-        : "装备";
   const waitingPricing = run?.waitingPricing || 0;
   const reused = run?.reused || 0;
   const aiCompleted = (run?.completed || 0) - reused;
@@ -155,7 +145,12 @@ export function AnalysisPreview() {
   const hiddenRecommendations = data?.rankingPagination?.hiddenTotal || 0;
   const sameCalculation =
     !run?.calculationVersion || run.calculationVersion === data?.profile?.calculationVersion;
-  const sameProfile = !run?.profileHash || run.profileHash === data?.profile?.hash;
+  // Newly captured servers change the market snapshot, even when the user kept all settings.
+  const sameProfile =
+    !run?.legacyPricing &&
+    (run?.configurationHash && data?.profile?.configurationHash
+      ? run.configurationHash === data.profile.configurationHash
+      : !run?.profileHash || run.profileHash === data?.profile?.hash);
   const sameMarket = !run?.marketExpired;
   const selectedModel = selectedModels[provider];
   const effectiveModel = selectedModel || defaultModels[provider];
@@ -192,17 +187,28 @@ export function AnalysisPreview() {
           AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]),
         );
         if (controller.signal.aborted || version !== clearedVersion.current) return;
-        if (firstLoad.current) {
+        if (firstLoad.current || next.activeRun) {
           const saved = next.activeRun || next.run;
           if (saved) {
             setProvider(saved.provider);
-            if (saved.status !== "completed")
+            if (saved.status !== "completed" && !saved.legacyPricing)
               setSelectedModels((previous) => ({ ...previous, [saved.provider]: saved.model }));
           }
           firstLoad.current = false;
         }
-        const { run, activeRun, counts, captureTasks, captureActivity, profile } = next;
+        const {
+          run,
+          activeRun,
+          counts,
+          captureTasks,
+          captureActivity,
+          profile,
+          preparing,
+          autoStartFailed,
+        } = next;
         setProgress({
+          preparing,
+          autoStartFailed,
           run,
           activeRun,
           counts,
@@ -211,7 +217,7 @@ export function AnalysisPreview() {
           profile,
         });
         setProgressError(null);
-        timer = setTimeout(refresh, next.activeRun ? 1500 : 5000);
+        timer = setTimeout(refresh, next.activeRun || next.preparing ? 1500 : 5000);
       } catch (failure) {
         if (controller.signal.aborted || version !== clearedVersion.current) return;
         setProgressError(pollingError(failure, "读取分析进度"));
@@ -398,25 +404,27 @@ export function AnalysisPreview() {
   };
   const startLabel = busy
     ? "正在处理…"
-    : running
-      ? waitingForRoles
-        ? "等待新角色…"
-        : searchingEquipment
-          ? "正在查价…"
+    : data?.preparing
+      ? "正在启动分析…"
+      : active
+        ? waitingForRoles
+          ? "等待新角色…"
           : "正在分析…"
-      : run && !sameModel
-        ? "按新模型开始分析"
-        : run && !sameMarket
-          ? "刷新行情并重新分析"
-          : run && (!sameCalculation || !sameProfile)
-            ? "按新规则开始分析"
-            : run?.status === "paused"
-              ? "继续分析"
-              : run?.status === "completed"
-                ? "分析新增或已更新商品"
-                : data?.counts.complete === 0
-                  ? "开始分析并等待采集"
-                  : "开始分析已有商品";
+        : run?.legacyPricing
+          ? "开始裸号分析"
+          : run && !sameModel
+            ? "按新模型开始分析"
+            : run && !sameMarket
+              ? "刷新行情并重新分析"
+              : run && (!sameCalculation || !sameProfile)
+                ? "按新规则开始分析"
+                : run?.status === "paused"
+                  ? "继续分析"
+                  : run?.status === "completed"
+                    ? "分析新增或已更新商品"
+                    : data?.counts.complete === 0
+                      ? "开始分析并等待采集"
+                      : "开始分析已有商品";
 
   return (
     <div className="analysis-page">
@@ -437,11 +445,12 @@ export function AnalysisPreview() {
         <section className="analysis-hero">
           <div className="analysis-hero-copy">
             <h1>商品分析</h1>
-            <p>
-              {data?.profile?.equipmentSearch || data?.profile?.petSearch
-                ? "装备分析已开启：按设置核对资产并查价，比较参考估值与挂牌价。"
-                : "当前新任务只分析裸号本体，装备、宝宝等资产未计入。可在采集工作台开启装备分析。"}
-            </p>
+            <p>采集开始后自动分析裸号。也可以在这里单独开始或暂停分析，装备和宝宝不计入估值。</p>
+            {data?.autoStartFailed && (
+              <p className="analysis-auth-notice" role="alert">
+                自动分析未能启动。请检查 AI 登录和模型设置，再手动开始分析。采集不受影响。
+              </p>
+            )}
             <AiConnectionControl
               provider={provider}
               onProviderChange={changeProvider}
@@ -464,7 +473,7 @@ export function AnalysisPreview() {
                   type="number"
                   min="1"
                   step="1"
-                  value={concurrency}
+                  value={active?.concurrency ?? concurrency}
                   disabled={busy || running}
                   onChange={(event) => setConcurrency(event.target.value)}
                 />
@@ -485,7 +494,7 @@ export function AnalysisPreview() {
               >
                 扩展安装与权限
               </a>
-              {active && (
+              {running && (
                 <button
                   className="analysis-button analysis-button-stop"
                   disabled={busy}
@@ -498,13 +507,15 @@ export function AnalysisPreview() {
                 sameCalculation &&
                 sameMarket &&
                 run &&
+                !run.legacyPricing &&
                 !!(run.failed + waitingPricing) && (
                   <button
                     className="analysis-button analysis-button-outline"
                     disabled={busy}
                     onClick={() => void mutate("/api/analysis/retry", { runId: run.id })}
                   >
-                    重试失败及待补齐的 {run.failed + waitingPricing} 件
+                    {waitingPricing ? "重试失败及待补齐的" : "重试失败的"}{" "}
+                    {run.failed + waitingPricing} 件
                   </button>
                 )}
             </div>
@@ -555,7 +566,7 @@ export function AnalysisPreview() {
             )}
             {settingsNotice && (
               <p className="analysis-start-hint" role="status">
-                设置已保存。点击开始分析，查看每条条件的判断结果；已有有效估值会复用，历史结果保留。
+                设置已保存。下次分析将按新条件判断，复用仍然有效的估值，历史结果保留。
               </p>
             )}
             {data?.profile && !data.profile.calculationCompatible && (
@@ -566,31 +577,33 @@ export function AnalysisPreview() {
             <p className="analysis-start-hint" role="status">
               {!data
                 ? "正在读取已采集商品…"
-                : active
-                  ? cooling
-                    ? "AI 服务请求受限，正在等待冷却；已完成结果保留，已发出请求继续保存。"
-                    : waitingForRoles
-                      ? active.total === 0
-                        ? "正在等待首个角色资料采集完整，完成后自动开始分析，无需再次点击。"
-                        : `资料完整的现有角色已处理完，等待新角色；资料采集完整后会自动继续分析。本轮 AI 分析完成 ${aiCompleted} 件，已复用 ${reused} 件，失败 ${active.failed} 件，价格待补齐 ${active.waitingPricing || 0} 件。`
-                      : (active.runningCount || 0) > 1
-                        ? `正在并发处理：${active.currentItems?.join("、")} · 本轮 AI 分析完成 ${aiCompleted}/${aiTotal} 件`
-                        : searchingEquipment
-                          ? `正在联网查${searchAsset}价格：${active.current || "准备下一件"} · 本轮 AI 分析完成 ${aiCompleted}/${aiTotal} 件`
+                : data.preparing
+                  ? "正在准备行情和 AI 连接，可随时暂停分析。"
+                  : active
+                    ? cooling
+                      ? "AI 服务请求受限，正在等待冷却；已完成结果保留，已发出请求继续保存。"
+                      : waitingForRoles
+                        ? active.total === 0
+                          ? "正在等待首个角色资料采集完整，完成后自动开始分析，无需再次点击。"
+                          : `资料完整的现有角色已处理完，等待新角色；资料采集完整后会自动继续分析。本轮 AI 分析完成 ${aiCompleted} 件，已复用 ${reused} 件，失败 ${active.failed} 件。`
+                        : (active.runningCount || 0) > 1
+                          ? `正在并发处理：${active.currentItems?.join("、")} · 本轮 AI 分析完成 ${aiCompleted}/${aiTotal} 件`
                           : `正在用 ${providerNames[active.provider]} 分析：${active.current || "准备下一件"} · 本轮 AI 分析完成 ${aiCompleted}/${aiTotal} 件`
-                  : data.counts.total === 0
-                    ? "尚未采集商品；可以先开始分析并等待，角色资料采集完整后会自动分析。"
-                    : run && !sameModel
-                      ? "模型选择已更改，下次分析使用所选模型，已有结果保留。"
-                      : run && !sameMarket
-                        ? "本批次区服行情已过期。重新分析将刷新行情并使用新批次，已有结果保留。"
-                        : run && (!sameCalculation || !sameProfile)
-                          ? "估值规则已更新，下次分析使用新规则，已有结果保留。"
-                          : run?.status === "paused"
-                            ? `${run.pauseNotice ? run.pauseNotice + "。" : "分析已暂停。"}已完成结果保留；继续时沿用原计价设置，并发数使用当前输入。`
-                            : run?.status === "completed"
-                              ? `本轮 AI 分析完成 ${aiCompleted} 件，已复用 ${reused} 件结果，${run.failed} 件失败，${waitingPricing} 件价格待补齐。待补齐项保留进度，需单独重试。`
-                              : `${data.counts.complete} 件资料完整，可以开始分析；${captureSummary}。`}
+                    : run?.legacyPricing
+                      ? "旧查价批次仅供查看。新分析只估算裸号价值。"
+                      : data.counts.total === 0
+                        ? "尚未采集商品；可以先开始分析并等待，角色资料采集完整后会自动分析。"
+                        : run && !sameModel
+                          ? "模型选择已更改，下次分析使用所选模型，已有结果保留。"
+                          : run && !sameMarket
+                            ? "本批次区服行情已过期。重新分析将刷新行情并使用新批次，已有结果保留。"
+                            : run && (!sameCalculation || !sameProfile)
+                              ? "估值规则已更新，下次分析使用新规则，已有结果保留。"
+                              : run?.status === "paused"
+                                ? `${run.pauseNotice ? run.pauseNotice + "。" : "分析已暂停。"}已完成结果保留；继续时沿用原计价设置，并发数使用当前输入。`
+                                : run?.status === "completed"
+                                  ? `本轮 AI 分析完成 ${aiCompleted} 件，已复用 ${reused} 件结果，${run.failed} 件失败。`
+                                  : `${data.counts.complete} 件资料完整，可以开始分析；${captureSummary}。`}
             </p>
             {waitingForRoles && (
               <div className="analysis-pending-note" role="status" aria-label="采集续采提示">
@@ -614,19 +627,6 @@ export function AnalysisPreview() {
                 </a>
               </div>
             )}
-            {active && searchingEquipment && active.pricingProgress && (
-              <p className="analysis-start-hint" role="status">
-                {active.pricingProgress.assetName || searchAsset}
-                {active.pricingProgress.page ? ` · 第 ${active.pricingProgress.page} 页` : ""}
-                {active.pricingProgress.validSamples !== undefined
-                  ? ` · 已核验 ${active.pricingProgress.validSamples} 个样本`
-                  : ""}
-                {active.pricingProgress.retryCount
-                  ? ` · 重试 ${active.pricingProgress.retryCount}/2`
-                  : ""}
-                {` · 本角色第 ${active.pricingProgress.round} 轮 · 最近进度 ${displayTime(active.pricingProgress.updatedAt)}`}
-              </p>
-            )}
             {active?.assetCounts && (
               <p className="analysis-start-hint">
                 {(active.runningCount || 0) > 1 ? `${active.current}的资产：` : ""}
@@ -648,23 +648,23 @@ export function AnalysisPreview() {
             <div className="analysis-visual-focus">
               <small>当前状态</small>
               <strong>
-                {running
-                  ? cooling
-                    ? "限流冷却中"
-                    : active?.rateLimit
-                      ? "降速恢复中"
-                      : waitingForRoles
-                        ? "等待新角色"
-                        : searchingEquipment
-                          ? "联网查价中"
+                {data?.preparing
+                  ? "正在启动分析"
+                  : active
+                    ? cooling
+                      ? "限流冷却中"
+                      : active?.rateLimit
+                        ? "降速恢复中"
+                        : waitingForRoles
+                          ? "等待新角色"
                           : "分析中"
-                  : run?.status === "paused"
-                    ? "已暂停"
-                    : run?.status === "completed"
-                      ? waitingPricing
-                        ? "有价格待补齐"
-                        : "已处理"
-                      : "待开始"}
+                    : run?.status === "paused"
+                      ? "已暂停"
+                      : run?.status === "completed"
+                        ? waitingPricing
+                          ? "有价格待补齐"
+                          : "已处理"
+                        : "待开始"}
               </strong>
               <span>
                 {run
@@ -687,8 +687,8 @@ export function AnalysisPreview() {
             <strong>{snapshot ? `${resultTotal} 件已有结果` : "正在加载…"}</strong>
             <p>
               {run
-                ? `本轮：${waitingPricing} 件价格待补齐 · ${run.failed} 件失败 · ${run.queued} 件排队中`
-                : "选择 AI 后点击开始分析"}
+                ? `本轮：${waitingPricing ? `${waitingPricing} 件价格待补齐 · ` : ""}${run.failed} 件失败 · ${run.queued} 件排队中`
+                : "开始采集后自动分析，也可手动开始"}
             </p>
           </div>
           <div>
@@ -1169,9 +1169,7 @@ export function AnalysisPreview() {
                   {(active?.runningCount || 0) > 1
                     ? `正在处理 ${active?.currentItems?.join("、")}`
                     : active?.current
-                      ? searchingEquipment
-                        ? `正在联网查${searchAsset}价格 · ${active.current}`
-                        : `正在分析 ${active.current}`
+                      ? `正在分析 ${active.current}`
                       : waitingForRoles
                         ? "等待新角色资料采集完整"
                         : running
@@ -1192,26 +1190,24 @@ export function AnalysisPreview() {
                   <li>
                     <span>1</span>
                     <div>
-                      <strong>完整存档，按范围提交</strong>
-                      <p>
-                        完整采集资料始终保留；关闭装备分析时仅向 AI 提交裸号资料与专用核对规则。
-                      </p>
+                      <strong>采集完整后自动排队</strong>
+                      <p>角色资料完整入库后进入分析队列，未采集完整的角色等待补采。</p>
                     </div>
                   </li>
                   <li>
                     <span>2</span>
                     <div>
-                      <strong>按任务开始时的开关确定分析范围</strong>
+                      <strong>估算裸号价值</strong>
                       <p>
-                        默认仅分析裸号。开启装备分析后，按查价范围核对本服挂牌并保存来源与未采用原因。
+                        按角色资料、区服金价和热度估算裸号价值。装备、灵饰和宝宝资料保留，可用于筛选。
                       </p>
                     </div>
                   </li>
                   <li>
                     <span>3</span>
                     <div>
-                      <strong>比较价格，展示搜索依据</strong>
-                      <p>展示总估值、价格组成和卖家要价；资料或报价不足时说明缺什么、怎么补。</p>
+                      <strong>比较裸号估值与挂牌价</strong>
+                      <p>展示估值依据、与卖家要价的差额和缺失的资料。</p>
                     </div>
                   </li>
                 </ol>

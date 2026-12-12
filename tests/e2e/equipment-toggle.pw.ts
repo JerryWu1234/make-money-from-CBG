@@ -4,10 +4,11 @@ import path from "node:path";
 import { expect, test } from "@playwright/test";
 import { browserStatus, crawlStatus } from "../fixtures/saved-role";
 
-test("首页装备总开关默认关闭、持久保存，保存失败不伪装切换成功", async ({ page }, testInfo) => {
-  let enabled = false;
-  let fail = false;
-  const writes: boolean[] = [];
+test("采集只发一次启动请求，自动显示裸号分析状态，保持手动分析入口", async ({ page }, testInfo) => {
+  let running = false;
+  let analysis: string | undefined;
+  const starts: string[] = [];
+  const deprecated: string[] = [];
   await page.context().route("**/*", async (route) => {
     const url = new URL(route.request().url());
     if (url.pathname === "/api/crawl/role-training-filter")
@@ -25,19 +26,21 @@ test("首页装备总开关默认关闭、持久保存，保存失败不伪装�
           body = { intervalSeconds: 60, random: false };
           break;
         case "/api/crawl/settings":
-          body = { analyzeEquipment: enabled };
-          break;
         case "/api/crawl/settings/save":
-          writes.push(route.request().postDataJSON().analyzeEquipment);
-          if (fail) return route.fulfill({ status: 500, json: { error: "模拟保存失败" } });
-          enabled = route.request().postDataJSON().analyzeEquipment;
-          body = { analyzeEquipment: enabled };
+        case "/api/analysis/start":
+          deprecated.push(url.pathname);
+          return route.fulfill({ status: 410, json: { error: "不应调用" } });
+        case "/api/crawl/start":
+          starts.push(url.pathname);
+          running = true;
+          analysis = "waiting_capture";
+          body = { ...crawlStatus(running, true), analysis };
           break;
         case "/api/browser/status":
           body = browserStatus;
           break;
         case "/api/crawl/status":
-          body = crawlStatus(false, true);
+          body = { ...crawlStatus(running, true), analysis };
           break;
         case "/api/crawl/records":
           body = { page: 1, total: 0, totalPages: 1, items: [] };
@@ -72,24 +75,26 @@ test("首页装备总开关默认关闭、持久保存，保存失败不伪装�
     });
   });
   await page.goto("http://cbg-ui.test");
-  const toggle = page.getByRole("checkbox", { name: "分析装备" });
-  await expect(toggle).toBeEnabled();
-  await expect(toggle).not.toBeChecked();
-  await expect(page.getByText("已关闭（默认）", { exact: false })).toBeVisible();
-  await toggle.click();
-  await expect(toggle).toBeChecked();
+  const section = page.getByRole("region", { name: "自动分析与采集说明" });
+  await expect(page.getByRole("checkbox", { name: "分析装备" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /开始分析|同时启动/ })).toHaveCount(0);
+  await expect(section.getByRole("link", { name: "查看分析进度" })).toHaveAttribute(
+    "href",
+    "/analysis-preview",
+  );
+  await page.getByRole("button", { name: "开始采集详情" }).click();
+  await expect(section).toContainText("正在等待完整角色资料");
+  analysis = "running";
+  await expect(section).toContainText("正在分析已入库的角色");
+  analysis = "paused";
+  await expect(section).toContainText("分析已暂停");
+  await expect(page.getByRole("button", { name: "暂停采集" })).toBeEnabled();
+  analysis = "failed";
+  await expect(section.getByRole("alert")).toContainText("自动分析未能启动");
   await page.reload();
-  await expect(toggle).toBeChecked();
-  await toggle.click();
-  await expect(toggle).not.toBeChecked();
-  await page.reload();
-  await expect(toggle).toBeEnabled();
-  await expect(toggle).not.toBeChecked();
-  fail = true;
-  await toggle.click();
-  await expect(page.getByRole("alert")).toHaveText("模拟保存失败");
-  await expect(toggle).not.toBeChecked();
-  expect(writes).toEqual([true, false, true]);
+  await expect(section.getByRole("alert")).toContainText("采集不受影响");
+  expect(starts).toEqual(["/api/crawl/start"]);
+  expect(deprecated).toEqual([]);
   await page
     .getByRole("region", { name: "详情采集" })
     .screenshot({ path: testInfo.outputPath("bare-role-default.png") });

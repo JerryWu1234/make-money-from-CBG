@@ -11,7 +11,16 @@ import { HeadRefreshSettings } from "./HeadRefreshSettings";
 import { DEFAULT_LISTING_AGE_MINUTES, describeHeadRefresh } from "../server/crawler/head-refresh";
 import { replaceSavedRecordKey, replaceSavedRecordsPage, savedRecordKey } from "./saved-view-state";
 
+const analysisStatus = {
+  starting: "正在启动裸号分析…",
+  waiting_capture: "分析已启动，正在等待完整角色资料。",
+  running: "正在分析已入库的角色。",
+  paused: "分析已暂停，采集可以继续。",
+  completed: "本批分析已完成。",
+  failed: "自动分析未能启动。请检查 AI 登录和模型设置，再手动开始分析。采集不受影响。",
+};
 type Status = CrawlStatus & {
+  analysis?: keyof typeof analysisStatus;
   recent?: { key: string; name: string; price: string; status: string; error?: string }[];
 };
 const CONCURRENCY_KEY = "cbg-crawl-concurrency";
@@ -28,12 +37,14 @@ function savedConcurrency() {
 }
 export function CrawlPanel({
   ready,
+  nativeMode = false,
   canPrepare = false,
   onRunning,
   onPrepare,
   preparationError,
 }: {
   ready: boolean;
+  nativeMode?: boolean;
   canPrepare?: boolean;
   onRunning: (running: boolean) => void;
   onPrepare?: () => Promise<void>;
@@ -55,44 +66,9 @@ export function CrawlPanel({
       /* Keep the input usable when storage is unavailable. */
     }
   }, [concurrency]);
-  const [analyzeEquipment, setAnalyzeEquipment] = useState<boolean | null>(null);
-  const [savingMode, setSavingMode] = useState(false);
   const [scheduleBusy, setScheduleBusy] = useState(true);
   const [dataRevision, setDataRevision] = useState(0);
   const clearedVersion = useRef(0);
-  useEffect(() => {
-    const control = new AbortController();
-    void fetch("/api/crawl/settings", { signal: control.signal, cache: "no-store" })
-      .then(async (response) => {
-        const data = await response.json();
-        if (!response.ok || typeof data.analyzeEquipment !== "boolean")
-          throw new Error(data.error || "无法读取装备分析设置");
-        setAnalyzeEquipment(data.analyzeEquipment);
-      })
-      .catch((e) => {
-        if (!control.signal.aborted) setError(e.message);
-      });
-    return () => control.abort();
-  }, []);
-  const saveMode = async (checked: boolean) => {
-    setSavingMode(true);
-    setError("");
-    try {
-      const response = await fetch("/api/crawl/settings/save", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ analyzeEquipment: checked }),
-        signal: AbortSignal.timeout(15000),
-      });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || "开关保存失败");
-      setAnalyzeEquipment(data.analyzeEquipment);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "开关保存失败");
-    } finally {
-      setSavingMode(false);
-    }
-  };
   const [selectedKey, setSelectedKey] = useState(savedRecordKey);
   const selectRecord = useCallback((key: string | null) => {
     setSelectedKey(key);
@@ -122,7 +98,7 @@ export function CrawlPanel({
         if (!response.ok) throw new Error(data.error || "无法读取采集进度");
         if (!closed && version === clearedVersion.current) {
           setStatus(data);
-          if (data.running && validConcurrency(data.concurrency))
+          if (!nativeMode && data.running && validConcurrency(data.concurrency))
             setConcurrency(String(data.concurrency));
           if (!data.running && data.totalSaved === 0 && !data.recent?.length) selectRecord(null);
           setTransportError("");
@@ -141,10 +117,10 @@ export function CrawlPanel({
       closed = true;
       clearTimeout(timer);
     };
-  }, [dataRevision, onRunning, selectRecord]);
+  }, [dataRevision, nativeMode, onRunning, selectRecord]);
   const action = useCallback(
     async (command: "start" | "stop") => {
-      const count = Number(concurrency);
+      const count = nativeMode ? 1 : Number(concurrency);
       if (command === "start" && !validConcurrency(count)) {
         setError("并发数必须是1至32之间的整数");
         return;
@@ -182,7 +158,7 @@ export function CrawlPanel({
         setBusy(false);
       }
     },
-    [concurrency, onPrepare, onRunning, ready],
+    [concurrency, nativeMode, onPrepare, onRunning, ready],
   );
   useEffect(() => {
     if (!waitingForReady || !pendingStart.current) return;
@@ -201,7 +177,7 @@ export function CrawlPanel({
       <div className="crawl-main">
         <h2>详情采集与续采</h2>
         <p className="status-note">
-          始终完整采集角色、装备、灵饰、宝宝等资料并保存到 SQLite；资料完整后才进入分析。
+          开始采集后自动分析裸号。角色资料完整入库后加入队列，装备和宝宝资料保留，不查官网价格。
         </p>
         <div className="crawl-toolbar">
           <label className="crawl-concurrency">
@@ -211,8 +187,8 @@ export function CrawlPanel({
               min="1"
               max="32"
               step="1"
-              value={concurrency}
-              disabled={busy || waitingForReady || !!status?.running}
+              value={nativeMode ? "1" : concurrency}
+              disabled={nativeMode || busy || waitingForReady || !!status?.running}
               onChange={(event) => setConcurrency(event.target.value)}
             />
           </label>
@@ -371,40 +347,29 @@ export function CrawlPanel({
         />
       </div>
       <aside className="crawl-settings" aria-label="采集设置与维护">
-        <section className="crawl-options" aria-label="分析范围与采集说明">
-          <label className="equipment-analysis-toggle">
-            <input
-              type="checkbox"
-              checked={analyzeEquipment === true}
-              disabled={analyzeEquipment === null || savingMode || busy}
-              onChange={(event) => void saveMode(event.target.checked)}
-            />
-            <strong>分析装备</strong>
-          </label>
-          <p className="status-note" role="status">
-            {analyzeEquipment === null
-              ? "正在读取分析模式…"
-              : savingMode
-                ? "正在保存…"
-                : analyzeEquipment
-                  ? "已开启：分析时按查价范围核对装备等资产的挂牌价格。"
-                  : "已关闭（默认）：只分析裸号本体，不查装备、灵饰、宝宝及玉魄价格；采集仍保留全部资料。"}
-            开关只影响新分析任务；已开始的分析沿用原设置。
+        <section className="crawl-options" aria-label="自动分析与采集说明">
+          <strong>裸号分析</strong>
+          <p className="status-note" role={status?.analysis === "failed" ? "alert" : "status"}>
+            {status?.analysis
+              ? analysisStatus[status.analysis]
+              : "手动或定时开始采集时，自动启动分析。"}
           </p>
           <p className="status-note">
-            并发数只支持正偶数，默认 {DEFAULT_CRAWL_CONCURRENCY}
-            个。详情页至少间隔5秒打开，打开后并行读取。开始或继续时，先用全部并发名额补采已保存的未完成任务，不分新老；补采结束后再发现商品。
-            持续采集时，有新号排队就优先派发新号，没有新号待派时用老号补空位；已经在途的老号继续完成。
-            失败任务独立保留，完整入库后才发布为商品并进入分析。列表首页按保存的固定或随机间隔检查，
-            每轮只检查上架时间范围内的商品，遇到超窗商品后等待刷新。修改后在下次开始或继续采集时生效。
+            优先使用上次常规分析的 AI、模型和并发数。你可以单独暂停或继续分析。
           </p>
+          <a href="/analysis-preview">查看分析进度</a>
+          <details>
+            <summary>采集顺序与并发</summary>
+            <p className="status-note">
+              {nativeMode ? "扩展模式一次采集一个角色。" : "并发抓取数可设为 1 到 32。"}
+              先补采未完成的角色，再优先采集新上架的角色。只在设定的上架时间范围内检查首页，修改设置后下次采集生效。
+            </p>
+          </details>
         </section>
         <section className="crawl-options" aria-label="运行记录与数据维护">
           <RunRecordSettings />
           <SqliteDataCleanup
-            disabled={
-              !status || !!status.running || busy || waitingForReady || savingMode || scheduleBusy
-            }
+            disabled={!status || !!status.running || busy || waitingForReady || scheduleBusy}
             onCleared={dataCleared}
           />
         </section>
