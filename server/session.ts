@@ -2,7 +2,7 @@ import { closeNativeAccess, nativeAccessStatus } from "./native-access";
 import { bindOfficialPage } from "./official-access";
 import { chromium, type Browser, type BrowserContext, type Page } from "playwright-core";
 import { CONNECTION_HELP, resolveCdpEndpoint, verifyCdpEndpoint } from "./chrome";
-import { CBG_HOME_URL, showBrowserWorkPages } from "./config";
+import { showBrowserWorkPages } from "./config";
 import { ensureWorkViewport } from "./viewport";
 import { openWorkTransport, type WorkTransport } from "./work-transport";
 import { diagnostics } from "./diagnostics";
@@ -482,11 +482,4 @@ export async function shutdownBrowserSession() {
 export function resetBrowserSessionLifecycle() {
   for (const entry of Object.values(pool.sessions)) entry.resetBrowserSessionLifecycle();
   pool.closing = false;
-}
-export function isCbgUrl(value: string): boolean {
-  try {
-    return new URL(value).origin === new URL(CBG_HOME_URL).origin;
-  } catch {
-    return false;
-  }
 }

@@ -20,7 +20,6 @@ type Binding = {
   lastQuery?: QueryRecord;
 };
 const bindings = new WeakMap<object, Binding>();
-const latest = new Map<string, Binding>();
 export type QueryDiagnostic = ((identity: QueryIdentity) => Promise<QueryEvidence>) & {
   /** Revoke the ordinary input lease before advancing the stop epoch. No recovery is implied. */
   suspend?: () => Promise<void>;
@@ -46,15 +45,10 @@ export class QueryHealthError extends Error {
 export function bindQueryPage(page: object, governor: AccessGovernor, context: AccessContext) {
   const binding = { governor, context: { ...context }, store: new QueryHealthStore(governor.db) };
   bindings.set(page, binding);
-  latest.set(context.pageId, binding);
 }
 export const pendingPageQuery = (page: object) => bindings.get(page)?.pending;
 export const queryPageIdentity = (page: object) => bindings.get(page)?.lastQuery?.identity;
 export const queryPageContext = (page: object) => bindings.get(page)?.context;
-export const snapshotQueryContexts = (runId?: string) =>
-  [...latest.values()]
-    .map(({ context }) => ({ ...context }))
-    .filter((context) => !runId || context.runId === runId);
 
 export function beginPageQuery(
   page: object,
@@ -333,15 +327,12 @@ export function moveObservedQuery(
   const binding = bindings.get(subject);
   if (!binding || binding.pending !== query || binding.context.queryId !== query.queryId)
     throw new QueryHealthError(query.queryId);
-  const priorPage = binding.context.pageId;
   binding.context = binding.governor.movePendingQuery(
     binding.context,
     document,
     actionId,
     navigation,
   );
-  if (latest.get(priorPage) === binding) latest.delete(priorPage);
-  latest.set(binding.context.pageId, binding);
   return binding.context;
 }
 

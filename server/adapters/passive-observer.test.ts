@@ -106,8 +106,31 @@ describe("MAIN passive observer", () => {
     f.control("bind");
     expect((f.window.ajax_with_recommend as () => number)()).toBe(7);
   });
+  it("does not read market menus or configuration on role pages", () => {
+    const observer = fixture();
+    const panels: string[] = [];
+    Object.assign(observer.scope.document, {
+      getElementById: (id: string) => {
+        panels.push(id);
+        return null;
+      },
+    });
+    let configs = 0;
+    observer.window.__CBGReadMarketConfig = () => ++configs;
+    observer.scope.location.href += "?act=show_overall_search_role";
+    observer.install();
+    observer.intervals[0]();
+    observer.scope.location.href = "https://xyq.cbg.163.com/web/equip/1/fixture";
+    observer.control("capture", true);
+    observer.flush();
+    expect(configs).toBe(0);
+    expect(panels).not.toContain("kind_check_panel");
+    expect(panels).not.toContain("equip_level_slider");
+    expect(observer.emitted.length).toBeGreaterThan(0);
+  });
   it("coalesces identical renders and shares cached configuration until an explicit fresh read", () => {
     const f = fixture();
+    f.scope.location.href += "?act=show_overall_search_equip";
     let calls = 0;
     f.window.__CBGReadMarketConfig = () => {
       calls++;
@@ -124,7 +147,7 @@ describe("MAIN passive observer", () => {
     f.control("capture", true);
     f.flush();
     expect(calls).toBe(2);
-    f.scope.location.href += "?page=2";
+    f.scope.location.href += "#page=2";
     f.intervals[0]();
     expect(calls).toBe(3);
     f.window.__CBGReadMarketConfig = () => {

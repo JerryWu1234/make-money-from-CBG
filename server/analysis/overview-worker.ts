@@ -1,11 +1,11 @@
 import { Worker } from "node:worker_threads";
 import path from "node:path";
-import type { AnalysisOverview } from "./types";
 import type { AnalysisStore, EmailRankingOptions } from "./store";
 
 type Options = Parameters<AnalysisStore["overview"]>[0];
 type Ranking = Awaited<ReturnType<AnalysisStore["emailRanking"]>>;
-type Result = AnalysisOverview | Ranking;
+type Lists = Awaited<ReturnType<AnalysisStore["overviewListsAsync"]>>;
+type Result = Lists | Ranking;
 class OverviewWorker {
   private readonly worker: Worker;
   private next = 0;
@@ -78,7 +78,7 @@ export function overviewOffThread(
   filename: string,
   options: Options,
   signal?: AbortSignal,
-): Promise<AnalysisOverview>;
+): Promise<Lists>;
 export function overviewOffThread(
   filename: string,
   options: Options | EmailRankingOptions,

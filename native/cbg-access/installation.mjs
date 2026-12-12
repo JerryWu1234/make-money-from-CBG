@@ -16,7 +16,6 @@ const extensionFiles = [
   "main.js",
   "market-config.js",
   "market-rules.js",
-  "pet-product-observation.js",
 ];
 
 // Chrome derives an unpacked extension's ID from its absolute path in the absence of a key.

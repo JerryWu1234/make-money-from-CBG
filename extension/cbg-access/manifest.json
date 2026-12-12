@@ -17,7 +17,7 @@
     },
     {
       "matches": ["https://xyq.cbg.163.com/*"],
-      "js": ["market-rules.js", "pet-product-observation.js", "isolated.js"],
+      "js": ["market-rules.js", "isolated.js"],
       "run_at": "document_start",
       "world": "ISOLATED",
       "all_frames": false

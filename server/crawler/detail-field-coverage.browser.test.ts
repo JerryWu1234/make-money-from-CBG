@@ -280,13 +280,7 @@ async function installObserver(page: Page) {
       },
     };
   });
-  for (const file of [
-    "market-config.js",
-    "market-rules.js",
-    "pet-product-observation.js",
-    "main.js",
-    "isolated.js",
-  ])
+  for (const file of ["market-config.js", "market-rules.js", "main.js", "isolated.js"])
     await page.addScriptTag({
       content: readFileSync(new URL(`../../extension/cbg-access/${file}`, import.meta.url), "utf8"),
     });

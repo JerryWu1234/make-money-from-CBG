@@ -19,8 +19,6 @@ import { bareRolePrompt } from "./bare-role-prompt";
 import { isDeepStrictEqual } from "node:util";
 import { analysisDataHash, buildProductDocument } from "./product-document";
 
-const nullableNumber = { type: ["number", "null"] };
-const strings = { type: "array", items: { type: "string" } };
 function disclosePricingScope(result: ValuationResult, profile: AnalysisProfile): ValuationResult {
   if (!profile.equipmentSearch && !profile.petSearch) {
     const notice =
@@ -44,53 +42,14 @@ function disclosePricingScope(result: ValuationResult, profile: AnalysisProfile)
     suggestions: [...(result.suggestions || []), notice],
   };
 }
-const LEGACY_VALUATION_SCHEMA = {
+// The calculator owns prices; the model returns only its evidence review.
+export const VALUATION_SCHEMA = {
   type: "object",
   additionalProperties: false,
-  required: [
-    "decision",
-    "asking_price",
-    "extra_cost",
-    "total_cost",
-    "model_value",
-    "max_listing_price",
-    "ideal_listing_price",
-    "margin_of_safety",
-    "items",
-    "missing_fields",
-    "pending_rules",
-    "reason",
-    "next_action",
-    "extracted_facts",
-  ],
+  required: ["decision", "reason", "extracted_facts"],
   properties: {
     decision: { type: "string", enum: ["BUY", "WATCH", "PASS", "NEED_INFO", "OUT_OF_SCOPE"] },
-    asking_price: nullableNumber,
-    extra_cost: nullableNumber,
-    total_cost: nullableNumber,
-    model_value: nullableNumber,
-    max_listing_price: nullableNumber,
-    ideal_listing_price: nullableNumber,
-    margin_of_safety: nullableNumber,
-    items: {
-      type: "array",
-      items: {
-        type: "object",
-        additionalProperties: false,
-        required: ["name", "input", "formula", "amount", "confirmed"],
-        properties: {
-          name: { type: "string" },
-          input: { type: "string" },
-          formula: { type: "string" },
-          amount: nullableNumber,
-          confirmed: { type: "boolean" },
-        },
-      },
-    },
-    missing_fields: strings,
-    pending_rules: strings,
     reason: { type: "string" },
-    next_action: { type: "string" },
     extracted_facts: {
       type: "array",
       maxItems: 40,
@@ -106,17 +65,6 @@ const LEGACY_VALUATION_SCHEMA = {
         },
       },
     },
-  },
-};
-// The calculator owns prices; the model returns only its evidence review.
-export const VALUATION_SCHEMA = {
-  type: "object",
-  additionalProperties: false,
-  required: ["decision", "reason", "extracted_facts"],
-  properties: {
-    decision: LEGACY_VALUATION_SCHEMA.properties.decision,
-    reason: LEGACY_VALUATION_SCHEMA.properties.reason,
-    extracted_facts: LEGACY_VALUATION_SCHEMA.properties.extracted_facts,
   },
 };
 export function valuationSchema(profile: AnalysisProfile) {
@@ -284,9 +232,7 @@ export function valuationPrompt(
   } = computed;
   return [
     profile.template,
-    !profile.equipmentSearch && !profile.petSearch
-      ? "【本轮范围】装备总开关已关闭，只核算裸号本体。忽略模板中要求装备、灵饰、宝宝、玉魄查价的部分，不将这些主动排除项列为待补齐，不把裸号价值称为整号总价。"
-      : "【本轮范围】装备总开关已开启，按本批次冻结的查价范围处理资产。",
+    "【本轮范围】装备总开关已开启，按本批次冻结的查价范围处理资产。",
     "【本平台的程序化输出要求】金额、明细及挂牌差额由服务端计算。AI核对资料、解释价格关系，并按下方要求逐条判断用户条件。返回JSON字段以输出结构为准，不返回金额和items，不输出Markdown或代码围栏。此结构取代模板中的完整报告格式。",
     "商品 ID：" +
       document.productKey +

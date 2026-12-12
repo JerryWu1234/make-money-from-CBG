@@ -628,6 +628,9 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, next: () => 
                 ...(params.get("includeRanking") === "false" ? { includeRanking: false } : {}),
                 ...(params.get("includeRecords") === "false" ? { includeRecords: false } : {}),
                 ...(params.get("includeResults") === "false" ? { includeResults: false } : {}),
+                ...(params.get("includeRunHistory") === "false"
+                  ? { includeRunHistory: false }
+                  : {}),
                 ...(scope === "all" ? {} : { scope: scope as SavedListingScope }),
               },
               controller.signal,

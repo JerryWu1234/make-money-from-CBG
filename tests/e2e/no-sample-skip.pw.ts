@@ -12,7 +12,7 @@ import {
   type EquipmentSource,
 } from "../../server/analysis/equipment-pricing";
 import { searchPetPricing } from "../../server/analysis/pet-pricing";
-import { searchPetGearPricing } from "../../server/analysis/pet-gear-search";
+import { skippedPetGearSnapshot } from "../fixtures/legacy-pet-gear";
 import { valuationRecord } from "../fixtures/analysis";
 import { buildProductDocument } from "../../server/analysis/product-document";
 
@@ -274,9 +274,9 @@ for (const rule of [
           },
           previous,
         ),
-      searchPetGear: (record, signal, previous, pets) => {
+      searchPetGear: async (record) => {
         gearCalls++;
-        return searchPetGearPricing(record, signal, previous, pets);
+        return skippedPetGearSnapshot(record, "无样本，未计入参考合计");
       },
       analyze: async () => {
         aiCalls++;

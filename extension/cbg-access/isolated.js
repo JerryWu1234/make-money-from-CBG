@@ -803,8 +803,8 @@
       "price_max",
       "level_min",
       "level_max",
-      ...(globalThis.__CBGMarketRules?.fieldIds || []),
-      ...(globalThis.__CBGMarketRules?.crossServerFields || []),
+      ...(marketSnapshot ? globalThis.__CBGMarketRules.fieldIds : []),
+      ...(marketSnapshot ? globalThis.__CBGMarketRules.crossServerFields : []),
     ]) {
       const input =
         document.getElementById(field) || document.querySelector(`form input[name="${field}"]`);
@@ -831,16 +831,6 @@
             (isWebAppPath() ? formatFenToYuan(globals.EquipInfo?.price) || undefined : undefined),
         }
       : undefined;
-    let marketProduct;
-    try {
-      const pet = globals.parsedPet ? globalThis.__CBGPetProductObservation?.(globals) : undefined;
-      marketProduct = pet
-        ? { kind: "pet", observation: pet }
-        : globalThis.__CBGMarketRules?.product(globals);
-    } catch {
-      /* Missing principal-product evidence stays unavailable to the validator. */
-    }
-    if (identityConflict) marketProduct = undefined;
     const infoPanels = [
       ...document.querySelectorAll("#info_panel, #equip_info, .equipInfo"),
     ].filter(
@@ -1148,7 +1138,6 @@
       bindingContext,
       productRevision: globals.productRevision,
       market: marketSnapshot,
-      marketProduct,
       productState,
       authenticated: hasMainRender ? authenticated : undefined,
       targetObservation: targetRect

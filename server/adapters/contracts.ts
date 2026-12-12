@@ -8,7 +8,6 @@ import type {
   RoleDiagnosticField,
 } from "../query-health/role-list-diagnostics";
 
-export const ADAPTER_SCHEMA_VERSION = 1 as const;
 export type AccessAdapterMode = "playwright" | "extension-native";
 export interface ObservationContext {
   schemaVersion: 1;
@@ -235,11 +234,6 @@ export interface PageSnapshot {
   webRoleDetailReady?: boolean;
   productRevision?: string;
   productState?: "selling" | "unavailable" | "unknown";
-  marketProduct?: {
-    kind: "equipment" | "pet-gear" | "pet";
-    observation: Record<string, unknown>;
-    directPanel?: boolean;
-  };
   petProof?: {
     text: string;
     elements: Record<string, string>[];

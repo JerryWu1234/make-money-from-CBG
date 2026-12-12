@@ -1096,8 +1096,6 @@ export class ExtensionNativeRuntime implements PageObserver, UiDriver {
       snapshot.detail = input.detail as RoleDetail;
     if (["selling", "unavailable", "unknown"].includes(String(input.productState)))
       snapshot.productState = input.productState as PageSnapshot["productState"];
-    if (input.marketProduct && typeof input.marketProduct === "object")
-      snapshot.marketProduct = input.marketProduct as PageSnapshot["marketProduct"];
     if (input.queryArgs && typeof input.queryArgs === "object")
       snapshot.queryArgs = input.queryArgs as Record<string, string | number>;
     if (input.market && typeof input.market === "object")

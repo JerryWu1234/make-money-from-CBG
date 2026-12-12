@@ -11,7 +11,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock("./condition-compiler", () => ({ compileConditionTexts: mocks.compile }));
 vi.mock("../crawler/controller", () => ({
   crawlDatabase: mocks.database,
-  crawlStatus: () => null,
+  crawlActivityStatus: () => null,
 }));
 import { compileAnalysisConditions } from "./controller";
 

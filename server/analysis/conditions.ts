@@ -72,11 +72,6 @@ export function conditionNodes(root: ConditionGroup): ConditionNode[] {
   ];
 }
 
-/** Conditions are evaluated locally; the valuation model never decides eligibility. */
-export function aiConditionNodes(_root: ConditionGroup): ConditionNode[] {
-  return [];
-}
-
 export function normalizeConditions(value: unknown): ConditionGroup | undefined {
   if (value == null) return undefined;
   const ids = new Set<string>();
@@ -197,10 +192,6 @@ export function priceConditionLabel(price: PriceCondition) {
   }`;
 }
 
-export function conditionPrompt(_root?: ConditionGroup) {
-  return "";
-}
-
 export function assertConditionsCompiled(root?: ConditionGroup) {
   if (!root) return;
   for (const node of conditionNodes(root)) {
@@ -208,21 +199,6 @@ export function assertConditionsCompiled(root?: ConditionGroup) {
       throw new Error(`${node.id} 条件尚未准备完成，请重新开始分析`);
   }
 }
-
-export const CONDITION_RESULTS_SCHEMA = {
-  type: "array",
-  maxItems: 60,
-  items: {
-    type: "object",
-    additionalProperties: false,
-    required: ["id", "status", "reason"],
-    properties: {
-      id: { type: "string" },
-      status: { type: "string", enum: ["met", "unmet", "unknown"] },
-      reason: { type: "string" },
-    },
-  },
-};
 
 function combine(
   left: ConditionResult["status"],

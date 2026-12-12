@@ -775,75 +775,81 @@
           : null;
       for (const name of ["CurSearchValue"])
         if (window[name] && typeof window[name] === "object") globals[name] = window[name];
-      globals.marketSliders = {};
-      for (const id of ["level_slider", "equip_level_slider"]) {
-        const options = document.getElementById?.(id)?.slider?.options;
-        if (
-          options &&
-          [
-            options.grid,
-            options.step,
-            ...(Array.isArray(options.range) ? options.range : []),
-          ].every((value) => typeof value === "number" && Number.isFinite(value))
+      if (
+        /\?act=show_(?:overall_search_(?:equip|pet|lingshi|yuanshen|yupo)|pet_equip_search_form)(?:#|$)/.test(
+          url,
         )
-          globals.marketSliders[id] = {
-            grid: options.grid,
-            step: options.step,
-            range: options.range,
-          };
-      }
-      globals.marketConfig =
-        typeof window.__CBGReadMarketConfig === "function"
-          ? memo(
-              "marketConfig",
-              [window.__CBGReadMarketConfig, location.href],
-              () => window.__CBGReadMarketConfig(),
-              force,
-              5000,
-            )
-          : undefined;
-      globals.marketMenus = {};
-      for (const id of [
-        "kind_check_panel",
-        "kind_panel",
-        "server_type_panel",
-        "fair_show_panel",
-        "special_effect_panel",
-        "special_skill_panel",
-        "gem_panel",
-        "added_attr_num_panel",
-        "check_mode_panel",
-        "equip_type_check_panel",
-        "equip_attr_check_panel",
-        "yupo_type_panel",
-        "special_teji",
-        "special_daoju",
-        "pet_skill_wrap",
-        "addon_skill_box",
-        "position_box",
-        "EquipPosBox",
-        "xiangqian_stone_attr_panel",
-        "texing_panel",
-        "high_neidan_panel",
-        "low_neidan_panel",
-      ]) {
-        const root = document.getElementById?.(id);
-        if (!root) continue;
-        globals.marketMenus[id] = [...root.querySelectorAll("li")]
-          .filter((node) => !node.querySelector("li"))
-          .map((node, index) => {
-            const stored =
-              node.getAttribute("data_value") ??
-              node.getAttribute("data-value") ??
-              node.retrieve?.("value");
-            return {
-              index,
-              tag: node.tagName,
-              id: node.id,
-              label: node.textContent?.trim() || "",
-              value: ["string", "number"].includes(typeof stored) ? String(stored) : "",
+      ) {
+        globals.marketSliders = {};
+        for (const id of ["level_slider", "equip_level_slider"]) {
+          const options = document.getElementById?.(id)?.slider?.options;
+          if (
+            options &&
+            [
+              options.grid,
+              options.step,
+              ...(Array.isArray(options.range) ? options.range : []),
+            ].every((value) => typeof value === "number" && Number.isFinite(value))
+          )
+            globals.marketSliders[id] = {
+              grid: options.grid,
+              step: options.step,
+              range: options.range,
             };
-          });
+        }
+        globals.marketConfig =
+          typeof window.__CBGReadMarketConfig === "function"
+            ? memo(
+                "marketConfig",
+                [window.__CBGReadMarketConfig, location.href],
+                () => window.__CBGReadMarketConfig(),
+                force,
+                5000,
+              )
+            : undefined;
+        globals.marketMenus = {};
+        for (const id of [
+          "kind_check_panel",
+          "kind_panel",
+          "server_type_panel",
+          "fair_show_panel",
+          "special_effect_panel",
+          "special_skill_panel",
+          "gem_panel",
+          "added_attr_num_panel",
+          "check_mode_panel",
+          "equip_type_check_panel",
+          "equip_attr_check_panel",
+          "yupo_type_panel",
+          "special_teji",
+          "special_daoju",
+          "pet_skill_wrap",
+          "addon_skill_box",
+          "position_box",
+          "EquipPosBox",
+          "xiangqian_stone_attr_panel",
+          "texing_panel",
+          "high_neidan_panel",
+          "low_neidan_panel",
+        ]) {
+          const root = document.getElementById?.(id);
+          if (!root) continue;
+          globals.marketMenus[id] = [...root.querySelectorAll("li")]
+            .filter((node) => !node.querySelector("li"))
+            .map((node, index) => {
+              const stored =
+                node.getAttribute("data_value") ??
+                node.getAttribute("data-value") ??
+                node.retrieve?.("value");
+              return {
+                index,
+                tag: node.tagName,
+                id: node.id,
+                label: node.textContent?.trim() || "",
+                value: ["string", "number"].includes(typeof stored) ? String(stored) : "",
+              };
+            });
+        }
       }
       // Only product/query data. Never enumerate window, storage, cookies or login objects.
       for (const name of [
@@ -950,73 +956,6 @@
       const encoded =
         document.querySelector("#equip_desc_value, #pet_desc")?.value ||
         (isWebDetail() && webEquipPath === location.pathname ? webEquipDesc : "");
-      safe(() => {
-        if (!encoded) return;
-        const decoded =
-          typeof window.decode_desc === "function" ? window.decode_desc(encoded) : encoded;
-        const pet =
-          typeof decoded === "string" &&
-          !decoded.trimStart().startsWith("{") &&
-          !decoded.trimStart().startsWith("[") &&
-          decoded.split(";").length >= 29 &&
-          typeof window.get_pet_attrs_info === "function"
-            ? window.get_pet_attrs_info(decoded, { only_basic_attr: true })
-            : JSON.parse(decoded);
-        if (
-          pet &&
-          Array.isArray(pet.all_skills) &&
-          Array.isArray(pet.neidan) &&
-          Array.isArray(pet.equip_list)
-        )
-          globals.parsedPet = pet;
-        globals.StorageStype = { pet: window.StorageStype?.pet };
-        const config = window.CBG_GAME_CONFIG || {};
-        const payloads = [
-          pet.evol_skill_list,
-          pet.evol_skills,
-          pet.other?.EvolSkill,
-          pet.other?.evol_skills,
-        ];
-        const ids = new Set(
-          [
-            ...(pet.all_skills || []).map(String),
-            String(pet.sp_skill_id || pet.sp_skill || "0"),
-            ...payloads.flatMap((value) =>
-              Array.isArray(value)
-                ? value.map((row) => String(row && typeof row === "object" ? row.skill_type : row))
-                : typeof value === "string"
-                  ? value.split("|")
-                  : [],
-            ),
-          ].filter((id) => /^[1-9]\d*$/.test(id)),
-        );
-        const mappings = {};
-        const initialIds = Array.from(ids);
-        for (const id of initialIds) {
-          const mapping = config.pet_skill_high_to_other_level_mapping?.[id];
-          if (mapping && typeof mapping === "object") {
-            mappings[id] = {
-              high_skill: mapping.high_skill,
-              low_skill: mapping.low_skill,
-              super_skill: mapping.super_skill,
-              name: mapping.name,
-            };
-            for (const value of [mapping.high_skill, mapping.low_skill, mapping.super_skill])
-              if (/^[1-9]\d*$/.test(String(value))) ids.add(String(value));
-          }
-        }
-        const skills = {};
-        for (const id of ids)
-          if (typeof config.pet_skill_desc?.[id]?.name === "string")
-            skills[id] = { name: config.pet_skill_desc[id].name };
-        globals.petConfig = {
-          CBG_GAME_CONFIG: {
-            pet_skill_desc: skills,
-            pet_skill_high_to_other_level_mapping: mappings,
-            pet_info: { [String(pet.type_id)]: config.pet_info?.[String(pet.type_id)] },
-          },
-        };
-      });
       if (
         info &&
         typeof window.decode_desc === "function" &&

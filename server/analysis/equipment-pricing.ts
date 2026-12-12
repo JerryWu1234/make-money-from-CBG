@@ -499,42 +499,6 @@ export function equipmentInventory(record: SavedRoleRecord, settings?: Valuation
   return { items, issues, captureComplete, inputHash };
 }
 
-export const EQUIPMENT_SEARCH_SCHEMA = {
-  type: "object",
-  additionalProperties: false,
-  required: ["items"],
-  properties: {
-    items: {
-      type: "array",
-      maxItems: 100,
-      items: {
-        type: "object",
-        additionalProperties: false,
-        required: ["key", "candidates", "note"],
-        properties: {
-          key: { type: "string" },
-          note: { type: "string" },
-          candidates: {
-            type: "array",
-            maxItems: EQUIPMENT_QUOTE_LIMIT,
-            items: {
-              type: "object",
-              additionalProperties: false,
-              required: ["url", "title", "price", "priceType", "quote"],
-              properties: {
-                url: { type: "string" },
-                title: { type: "string" },
-                price: { type: ["number", "null"] },
-                priceType: { type: "string", enum: ["listing", "unknown"] },
-                quote: { type: "string" },
-              },
-            },
-          },
-        },
-      },
-    },
-  },
-};
 export function safeEquipmentUrl(value: string) {
   const url = new URL(value);
   if (
@@ -592,18 +556,6 @@ export function listingPrices(text: string) {
     ),
   ].map((match) => Number(match[1].replace(/,/g, "")));
 }
-export async function readEquipmentSource(url: string, signal: AbortSignal) {
-  const response = await fetch(safeEquipmentUrl(url), {
-    signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
-    redirect: "error",
-    credentials: "omit",
-  });
-  if (!response.ok) throw new Error("来源网页读取失败：" + response.status);
-  const bytes = await response.arrayBuffer();
-  if (bytes.byteLength > 2 * 1024 * 1024) throw new Error("来源页面过大");
-  return new TextDecoder("utf-8").decode(bytes);
-}
-
 /** Verify the primary-product price and exact or comparable attributes against the read page. */
 export function verifyEquipmentCandidate(
   item: EquipmentPricingItem,

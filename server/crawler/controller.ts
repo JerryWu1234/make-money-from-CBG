@@ -85,6 +85,10 @@ function publishCrawl(activity: ActiveCrawl): CrawlStartResult {
     .catch((error: unknown) => diagnostics.record("analysis.capture_start_failed", { error }));
   return { status: crawlStatus(), started: true, activity };
 }
+export function crawlActivityStatus() {
+  const { running, phase, newRunning, oldRunning } = cache.status;
+  return { running, phase, newRunning, oldRunning };
+}
 export function crawlStatus() {
   return {
     ...cache.status,
@@ -122,9 +126,6 @@ export function savedDetail(key: string) {
 }
 export function crawlDatabase() {
   return store().db;
-}
-export function captureRetryItems(keys?: string[]) {
-  return store().retryItems(keys);
 }
 export function savedRecords(
   page: number,

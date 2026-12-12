@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vite-plus/test";
 import { CrawlStore } from "../crawler/store";
 import {
   analysisRecord,
@@ -18,7 +18,6 @@ const mocks = vi.hoisted(() => ({
   database: vi.fn(),
   connect: vi.fn(),
   profile: vi.fn(),
-  retries: vi.fn(),
   startCrawl: vi.fn(),
   activity: vi.fn(),
   status: vi.fn(),
@@ -27,10 +26,9 @@ const mocks = vi.hoisted(() => ({
 }));
 vi.mock("../crawler/controller", () => ({
   crawlDatabase: mocks.database,
-  captureRetryItems: mocks.retries,
   startCrawl: mocks.startCrawl,
   crawlActivity: mocks.activity,
-  crawlStatus: mocks.status,
+  crawlActivityStatus: mocks.status,
   isCrawling: mocks.crawling,
   stopCrawl: mocks.stopCrawl,
 }));
@@ -47,6 +45,7 @@ vi.mock("./profile", async (original) => ({
 const serviceKey = Symbol.for("cbg.analysis-service.v1");
 const runtime = globalThis as typeof globalThis & { [serviceKey]?: unknown };
 let crawl: CrawlStore;
+let retryItems: MockInstance<CrawlStore["retryItems"]>;
 beforeEach(() => {
   resetServiceLifecycle();
   delete runtime[serviceKey];
@@ -58,7 +57,7 @@ beforeEach(() => {
   crawl.save(record.listing, record.detail!);
   mocks.database.mockReturnValue(crawl.db);
   mocks.profile.mockReturnValue(createProfile("reload test", undefined, false));
-  mocks.retries.mockImplementation((keys?: string[]) => crawl.retryItems(keys));
+  retryItems = vi.spyOn(crawl, "retryItems");
   mocks.crawling.mockReturnValue(false);
   mocks.status.mockReturnValue(undefined);
 });
@@ -119,7 +118,7 @@ describe("分析服务刷新恢复", () => {
       .run(JSON.stringify(profile), id);
     const controller = await import("./controller");
     await expect(controller.resumeAnalysis(id)).rejects.toThrow("区服行情已过期");
-    expect(mocks.retries).not.toHaveBeenCalled();
+    expect(retryItems).not.toHaveBeenCalled();
     expect(mocks.connect).not.toHaveBeenCalled();
     expect(store.run(id)?.status).toBe("paused");
     expect(crawl.count()).toBe(1);
@@ -216,7 +215,7 @@ it.each([false, true])(
     const controller = await import("./controller");
     const run = await controller.startAnalysis("codex");
     expect(run).toMatchObject({ status: "running", total: 0, phase: "waiting_capture" });
-    expect(mocks.retries).not.toHaveBeenCalled();
+    expect(retryItems).not.toHaveBeenCalled();
     expect(mocks.startCrawl).not.toHaveBeenCalled();
     expect(analyze).not.toHaveBeenCalled();
     expect(controller.analysisOverview({})).not.toHaveProperty("capturePreparation");
@@ -441,7 +440,7 @@ it("已采齐资料直接分析裸号，不生成装备或宝宝报价", async (
   expect(JSON.parse(String(task.result_json)).valuation.asset_scope).toBe("body");
   expect(task.result_json).not.toBeNull();
   expect(mocks.startCrawl).not.toHaveBeenCalled();
-  expect(mocks.retries).not.toHaveBeenCalled();
+  expect(retryItems).not.toHaveBeenCalled();
   expect(analyze).toHaveBeenCalledOnce();
 });
 
@@ -461,7 +460,7 @@ it.each([false, true])(
     const run = await controller.startAnalysis("codex");
     expect(run).toMatchObject({ total: 1, status: "running" });
     expect(mocks.startCrawl).not.toHaveBeenCalled();
-    expect(mocks.retries).not.toHaveBeenCalled();
+    expect(retryItems).not.toHaveBeenCalled();
     expect(mocks.activity).not.toHaveBeenCalled();
     expect(controller.analysisOverview({})).not.toHaveProperty("capturePreparation");
     expect(controller.appendCapturedAnalysis()).toBe(0);

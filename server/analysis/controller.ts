@@ -8,7 +8,7 @@ import { compileConditionTexts } from "./condition-compiler";
 import { aiProvider } from "../ai-connection";
 import { prepareAnalysisClient } from "../ai-connection";
 import type { AiProvider } from "../ai/types";
-import { crawlDatabase, crawlStatus } from "../crawler/controller";
+import { crawlActivityStatus, crawlDatabase } from "../crawler/controller";
 import { AnalysisRunner } from "./runner";
 import { AnalysisStore } from "./store";
 import { EXPIRED_MARKET_NOTICE, refreshMarket, marketServers } from "./market";
@@ -100,7 +100,7 @@ async function prepareRun(
 }
 
 function overviewStatus(profile: ReturnType<typeof loadProfile>) {
-  const capture = crawlStatus();
+  const capture = crawlActivityStatus();
   return {
     preparing: !!runtime[serviceKey]?.preparing,
     autoStartFailed: !!runtime[serviceKey]?.autoStartFailed,
@@ -144,10 +144,10 @@ export async function analysisOverviewAsync(
   const profile = loadProfile(store.db, PROMPT_FILE, { allowExpiredMarket: true });
   const file = databaseFile(store);
   const query = { ...options, currentProfile: profile };
-  const overview = await (file
-    ? overviewOffThread(file, query, signal)
-    : store.overviewAsync(query, signal));
-  return { ...overview, ...store.progress(options), ...overviewStatus(profile) };
+  const overview = file
+    ? { ...(await overviewOffThread(file, query, signal)), ...store.progress(options) }
+    : await store.overviewAsync(query, signal);
+  return { ...overview, ...overviewStatus(profile) };
 }
 function databaseFile(store: AnalysisStore) {
   return String(store.db.prepare("PRAGMA database_list").get()?.file || "");

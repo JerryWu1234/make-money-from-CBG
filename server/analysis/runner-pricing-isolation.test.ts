@@ -13,7 +13,6 @@ import {
 import { createProfile, DEFAULT_SETTINGS, PROMPT_FILE } from "./profile";
 import { equipmentPricingPlan } from "./equipment-pricing";
 import { petInventory } from "./pet-pricing";
-import { assertPetUIArguments } from "./browser-pet-source";
 import { finishPricingSearch } from "./pricing-progress";
 
 const cleanup: Array<() => Promise<void>> = [];
@@ -135,10 +134,14 @@ it("逐件检查点保持运行，连续保存不污染CAS基线，暂停后保�
 });
 it("宝宝成长表单误差暂停批次，保留首件并不启动后续角色", async () => {
   const c = setup(true);
-  c.searchPets.mockImplementationOnce(async () => {
-    assertPetUIArguments({ growth: 1009 }, { growth: 1008 });
-    throw new Error("应当先拒绝成长误差");
-  });
+  c.searchPets.mockRejectedValueOnce(
+    Object.assign(
+      new Error("宝宝官网表单实际条件与计划不一致：growth (expected: 1009, actual: 1008)"),
+      {
+        code: "PET_GROWTH_ARGUMENT_MISMATCH",
+      },
+    ),
+  );
   const id = await c.runner.start("codex", true, c.profile, false, undefined, 1, undefined, 1);
   await c.runner.settled();
   expect(c.store.run(id)).toMatchObject({
