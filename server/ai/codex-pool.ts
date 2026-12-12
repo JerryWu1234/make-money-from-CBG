@@ -1,3 +1,4 @@
+import { windowsCodex } from "../../scripts/windows.mjs";
 import { spawn } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -75,10 +76,12 @@ async function startTransport(): Promise<CodexPoolTransport> {
   const cliDirectory = dirname(sdkRequire.resolve("@openai/codex/package.json"));
   const directory = await mkdtemp(join(tmpdir(), "cbg-codex-pool-"));
   const env = codexHomeEnv();
+  const cli = join(cliDirectory, "bin", "codex.js");
+  const windows = process.platform === "win32" ? windowsCodex(cli, env) : undefined;
   const child = spawn(
-    process.execPath,
+    windows?.executable ?? process.execPath,
     [
-      join(cliDirectory, "bin", "codex.js"),
+      ...(windows ? [] : [cli]),
       "app-server",
       "--listen",
       "stdio://",
@@ -99,7 +102,8 @@ async function startTransport(): Promise<CodexPoolTransport> {
     ],
     {
       cwd: directory,
-      env,
+      env: windows?.env ?? env,
+      windowsHide: true,
       stdio: ["pipe", "pipe", "pipe"],
       detached: process.platform !== "win32",
     },
@@ -132,23 +136,9 @@ async function startTransport(): Promise<CodexPoolTransport> {
       throw new Error("Codex 分析服务已退出，但无法确认子进程关闭");
     }
     if (process.platform === "win32" && child.pid) {
-      // Windows has no process-group signal; terminate only this child's process tree.
-      const killer = spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
-        stdio: "ignore",
-        windowsHide: true,
-      });
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(() => {
-          killer.kill();
-          resolve();
-        }, 2_000);
-        const done = () => {
-          clearTimeout(timer);
-          resolve();
-        };
-        killer.once("error", done);
-        killer.once("close", done);
-      });
+      // The launcher owns a kill-on-close Windows job. Target its process handle,
+      // avoiding a shell lookup or a second PID-based operation after exit.
+      child.kill();
       if (await waitClosed(2_000)) return;
       throw new Error("无法确认 Codex 分析服务进程树已关闭");
     }

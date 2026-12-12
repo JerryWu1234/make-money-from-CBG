@@ -1,4 +1,8 @@
-# CBG 扩展与 macOS 输入宿主
+# CBG 扩展与系统输入宿主
+
+Windows 11 x64 使用当前用户的 Chrome Native Messaging 注册项、带身份验证的命名管道和 Windows UI 自动化。安装目录为 `%LOCALAPPDATA%\CBGAccess`。操作步骤和自检见 [Windows 使用说明](../../docs/windows-setup.md)。
+
+## macOS 输入宿主
 
 这条实验通路由限域 MV3 扩展、Chrome Native Messaging、当前服务的 Unix socket 和原生 AX/Quartz 输入组成。读取、等待、目标定位和证据均不连接 CDP；业务资料仍走项目原有身份、完整性及数据库事务门槛。
 

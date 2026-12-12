@@ -1,3 +1,4 @@
+import { pipeServer } from "../../native/cbg-access/windows-bridge.mjs";
 import { randomUUID } from "node:crypto";
 import {
   nativeWorkflowActivity,
@@ -684,6 +685,15 @@ export class ExtensionNativeRuntime implements PageObserver, UiDriver {
   }
   private async listen() {
     const file = this.options.socketPath;
+    if (process.platform === "win32") {
+      if (!/^\\\\\.\\pipe\\cbg-access-[a-f0-9]{32}$/.test(file))
+        throw new Error("Windows 本地连接地址无效");
+      await this.bindServer(
+        pipeServer(file, (socket) => this.accept(socket)),
+        file,
+      );
+      return;
+    }
     if (!path.isAbsolute(file) || Buffer.byteLength(file) > 100)
       throw new Error("原生桥接 Unix socket 路径无效");
     mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
@@ -704,7 +714,13 @@ export class ExtensionNativeRuntime implements PageObserver, UiDriver {
       });
       unlinkSync(file);
     }
-    const server = net.createServer((socket) => this.accept(socket));
+    await this.bindServer(
+      net.createServer((socket) => this.accept(socket)),
+      file,
+    );
+    chmodSync(file, 0o600);
+  }
+  private async bindServer(server: Server, file: string) {
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
       server.listen(file, () => {
@@ -712,7 +728,6 @@ export class ExtensionNativeRuntime implements PageObserver, UiDriver {
         resolve();
       });
     });
-    chmodSync(file, 0o600);
     this.server = server;
   }
   private accept(socket: Socket) {
@@ -2316,7 +2331,7 @@ export class ExtensionNativeRuntime implements PageObserver, UiDriver {
         permissions?.accessibility !== true && "辅助功能权限",
         permissions?.inputMonitoring !== true && "输入监控权限",
         permissions?.inputMonitorActive !== true && "输入监控未运行",
-        permissions?.locked !== false && "macOS 桌面尚未确认解锁",
+        permissions?.locked !== false && "桌面尚未确认解锁",
         permissions?.frontmostChrome !== true && "Chrome 不在前台",
       ].filter(Boolean);
       if (!native.ok || missing.length)
@@ -2462,7 +2477,7 @@ export class ExtensionNativeRuntime implements PageObserver, UiDriver {
     const server = this.server;
     this.server = undefined;
     if (server) await new Promise<void>((resolve) => server.close(() => resolve()));
-    if (existsSync(this.options.socketPath)) {
+    if (process.platform !== "win32" && existsSync(this.options.socketPath)) {
       const file = lstatSync(this.options.socketPath);
       if (file.isSocket() && file.uid === process.getuid?.()) unlinkSync(this.options.socketPath);
     }

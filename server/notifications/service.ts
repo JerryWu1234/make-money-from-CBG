@@ -44,7 +44,7 @@ export class EmailNotifications {
         return entry;
       } catch {
         this.loading = undefined;
-        throw new EmailError("无法读取邮件设置，请检查系统钥匙串是否已解锁后重试", 503);
+        throw new EmailError("无法读取邮件设置，请检查系统钥匙串或 Windows 凭据管理器后重试", 503);
       }
     })());
   }
@@ -76,7 +76,7 @@ export class EmailNotifications {
         if (next) await entry.setPassword(JSON.stringify(next));
         else await entry.deleteCredential();
       } catch {
-        throw new EmailError("无法更新系统钥匙串，邮件设置未更改", 503);
+        throw new EmailError("无法更新系统凭据，邮件设置未更改", 503);
       }
       this.configure(next);
       return await this.status();

@@ -99,7 +99,10 @@ function EmailDialog({ onClose }: { onClose: () => void }) {
 
   async function apply(action: Action | "refresh") {
     if (!draft || busy) return;
-    if (action === "clear" && !window.confirm("关闭通知并从系统钥匙串删除邮箱设置和应用专用密码？"))
+    if (
+      action === "clear" &&
+      !window.confirm("关闭通知并从系统凭据存储删除邮箱设置和应用专用密码？")
+    )
       return;
     setError("");
     setNotice("");
@@ -223,7 +226,7 @@ function EmailDialog({ onClose }: { onClose: () => void }) {
                     >
                       创建应用专用密码
                     </a>
-                    。请勿填写登录密码。设置保存在本机系统钥匙串。
+                    。请勿填写登录密码。设置保存在本机钥匙串或 Windows 凭据管理器。
                   </>
                 )}
               </p>

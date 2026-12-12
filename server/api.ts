@@ -907,7 +907,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, next: () => 
       const { browserSettings } = await import("./browser-settings");
       if (browserSettings().accessAdapter !== "extension-native") {
         res.statusCode = 400;
-        res.end(JSON.stringify({ error: "自动点击全服搜索仅支持扩展读取与 macOS 输入通路" }));
+        res.end(JSON.stringify({ error: "自动点击全服搜索仅支持扩展读取与 系统输入通路" }));
         return;
       }
       await resumeAccessForUser("capture");

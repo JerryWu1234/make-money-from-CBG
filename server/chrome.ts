@@ -48,10 +48,23 @@ export function parseDevToolsEndpoint(contents: string): string {
 }
 
 // 只读取日常 Chrome 发布的连接地址，不扫描其他浏览器或复制用户配置。
+export function chromeDataDirectory(
+  platform = process.platform,
+  env = process.env,
+  home = os.homedir(),
+) {
+  if (env.CBG_CHROME_USER_DATA_DIR) return env.CBG_CHROME_USER_DATA_DIR;
+  if (platform === "win32")
+    return path.win32.join(
+      env.LOCALAPPDATA || path.win32.join(home, "AppData", "Local"),
+      "Google",
+      "Chrome",
+      "User Data",
+    );
+  return path.join(home, "Library/Application Support/Google/Chrome");
+}
 export async function resolveCdpEndpoint(): Promise<string> {
-  const directory =
-    process.env.CBG_CHROME_USER_DATA_DIR ||
-    path.join(os.homedir(), "Library/Application Support/Google/Chrome");
+  const directory = chromeDataDirectory();
   try {
     return parseDevToolsEndpoint(
       await readFile(path.join(directory, "DevToolsActivePort"), "utf8"),

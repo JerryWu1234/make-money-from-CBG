@@ -1,3 +1,4 @@
+import { windowsCodex } from "../../scripts/windows.mjs";
 import { spawn } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -52,10 +53,12 @@ async function startServer(): Promise<Rpc> {
   const cliDirectory = dirname(sdkRequire.resolve("@openai/codex/package.json"));
   const env = codexHomeEnv();
   const directory = await mkdtemp(join(tmpdir(), "cbg-codex-auth-"));
+  const cli = join(cliDirectory, "bin", "codex.js");
+  const windows = process.platform === "win32" ? windowsCodex(cli, env) : undefined;
   const child = spawn(
-    process.execPath,
+    windows?.executable ?? process.execPath,
     [
-      join(cliDirectory, "bin", "codex.js"),
+      ...(windows ? [] : [cli]),
       "app-server",
       "--listen",
       "stdio://",
@@ -79,7 +82,8 @@ async function startServer(): Promise<Rpc> {
     ],
     {
       cwd: directory,
-      env,
+      env: windows?.env ?? env,
+      windowsHide: true,
       stdio: ["pipe", "pipe", "pipe"],
       detached: process.platform !== "win32",
     },
@@ -408,11 +412,27 @@ async function runCodexRequestRaw(
   const structuredReview = options?.bareRoleReview || options?.conditionReview;
   try {
     signal.throwIfAborted();
+    const env = codexHomeEnv();
+    const windows =
+      process.platform === "win32"
+        ? windowsCodex(
+            join(
+              dirname(
+                createRequire(import.meta.resolve("@openai/codex-sdk")).resolve(
+                  "@openai/codex/package.json",
+                ),
+              ),
+              "bin",
+              "codex.js",
+            ),
+            env,
+          )
+        : undefined;
     const codex = new Codex({
-      codexPathOverride: fileURLToPath(
-        new URL("../../scripts/codex-stateless.mjs", import.meta.url),
-      ),
-      env: codexHomeEnv(),
+      codexPathOverride:
+        windows?.executable ??
+        fileURLToPath(new URL("../../scripts/codex-stateless.mjs", import.meta.url)),
+      env: windows?.env ?? env,
       configOverrides: CODEX_HTTP_OVERRIDES,
       config: {
         forced_login_method: "chatgpt",

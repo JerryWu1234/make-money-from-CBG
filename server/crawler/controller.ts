@@ -175,7 +175,7 @@ export async function startCrawl(
   };
   validateCrawlOptions(options);
   if (browserSettings().accessAdapter === "extension-native" && (options.concurrency ?? 1) !== 1)
-    throw new Error("扩展与 macOS 输入当前只支持并发 1，请将采集并发改为 1 后开始");
+    throw new Error("扩展与 系统输入当前只支持并发 1，请将采集并发改为 1 后开始");
   if (options.refresh) store().retryItems(options.keys, true);
   if (isCrawling()) return { status: crawlStatus(), started: false, activity: cache.activeRun };
   if (browserSettings().accessAdapter === "extension-native")
@@ -481,7 +481,7 @@ async function startNativeCrawl(
     minRoleTrainingTotal: options.minRoleTrainingTotal ?? null,
     filteredTraining: 0,
     error: undefined,
-    message: "正在通过扩展读取与 macOS 输入采集",
+    message: "正在通过扩展读取与 系统输入采集",
     saved: 0,
     skipped: 0,
     failed: 0,

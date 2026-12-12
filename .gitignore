@@ -37,3 +37,6 @@ playwright-report/
 data/
 *.sqlite-wal
 *.sqlite-shm
+
+# Encrypted Gmail transfer files belong outside the checkout
+*.cbgmail

@@ -1,5 +1,6 @@
 import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite-plus";
 
@@ -62,6 +63,15 @@ writeFileSync(path.join(directory, "current.json"), JSON.stringify(ready, null, 
 });
 record("ready", ready);
 console.log("CBG_STABLE_LOCAL_SERVER", ready.url, "source watching disabled");
+if (process.platform === "win32" && process.argv.includes("--open")) {
+  const open = spawn(
+    path.join(process.env.SystemRoot || "C:\\Windows", "explorer.exe"),
+    [ready.url + "analysis-preview"],
+    { windowsHide: true, stdio: "ignore" },
+  );
+  open.once("error", () => console.log("请打开 " + ready.url + "analysis-preview"));
+  open.unref();
+}
 setInterval(() => {
   record("heartbeat", { uptime: process.uptime(), memory: process.memoryUsage() });
 }, 60_000).unref();
