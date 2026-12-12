@@ -18,6 +18,9 @@ import type { Listing, PetSnapshot, RoleDetail, TabSnapshot } from "../crawler/t
 import type { ActionPlan, PageObserver, PageSnapshot, SemanticTarget } from "./contracts";
 import { LocalDetailReadError, UnsupportedAdapterOperation } from "./contracts";
 import {
+  childSkillFromTooltip,
+  emptyChildSkillLabel,
+  isChildSkillIcon,
   itemNeedsTooltip,
   officialRoleIconDescription,
   tooltipSkillLevel,
@@ -97,8 +100,14 @@ export async function collectNativeDetail(
       ),
     };
   };
-  const inspect = async (snapshot: TabSnapshot, elements = snapshot.elements, pet = false) => {
+  const inspect = async (
+    snapshot: TabSnapshot,
+    elements = snapshot.elements,
+    pet = false,
+    childIndex?: number,
+  ) => {
     snapshot.items = [];
+    let childSlot = 0;
     const mountIcons =
       snapshot.name.split(" / ")[0] === "坐骑"
         ? elements.filter((entry) => entry.data_equip_location === "jinjie_skill_grid")
@@ -136,6 +145,19 @@ export async function collectNativeDetail(
     );
     for (const [index, attributes] of elements.entries()) {
       signal.throwIfAborted();
+      const childSkill = childIndex !== undefined && !pet && isChildSkillIcon(attributes);
+      if (childSkill) {
+        childSlot++;
+        const label = emptyChildSkillLabel(attributes);
+        if (label) {
+          (snapshot.emptyChildSkillSlots ??= []).push({
+            index: childSlot,
+            label,
+            source: "element-attributes",
+          });
+          continue;
+        }
+      }
       if (
         officialOrdinaryMountLevels &&
         ordinaryMountIcons.includes(attributes) &&
@@ -203,6 +225,95 @@ export async function collectNativeDetail(
               entry.location === (attributes.data_equip_location || ""),
           ) || [];
         const control = candidates.length === 1 ? candidates[0] : undefined;
+        if (childSkill) {
+          const binding = control?.childSkill;
+          const missing = () =>
+            new LocalDetailReadError(
+              `孩子${childIndex + 1}的第${childSlot}个技能未能核实名称、描述或空槽标记`,
+            );
+          if (
+            !control ||
+            !binding?.token ||
+            binding.childIndex !== childIndex ||
+            !initialRevision ||
+            current.productRevision !== initialRevision ||
+            current.url !== detailUrl ||
+            !identity(current) ||
+            current.controls?.selectedChild !== childIndex
+          )
+            throw missing();
+          const before = current;
+          current = await io.query(
+            { kind: "inspect-item", ...control },
+            { kind: "changed" },
+            signal,
+          );
+          const observed = current.targetObservation;
+          const tip = observed?.childSkillTooltip;
+          if (
+            !identity(current) ||
+            current.url !== detailUrl ||
+            current.context.pageId !== before.context.pageId ||
+            current.context.pageGeneration !== before.context.pageGeneration ||
+            current.context.browserSessionEpoch !== before.context.browserSessionEpoch ||
+            current.context.stopEpoch !== before.context.stopEpoch ||
+            current.productRevision !== initialRevision ||
+            current.access !== "normal" ||
+            !current.visible ||
+            current.loading ||
+            current.authenticated === false ||
+            current.controls?.selectedChild !== childIndex ||
+            current.controls.items[control.index]?.childSkill?.token !== binding.token ||
+            current.detail?.tabs[0]?.name !== "召唤兽/孩子" ||
+            !observed?.actionId ||
+            observed.actionId !== current.context.actionId
+          )
+            throw missing();
+          const updated = current.detail.tabs[0].elements[control.index];
+          if (
+            updated &&
+            isChildSkillIcon(updated) &&
+            updated.data_equip_name?.trim() &&
+            updated.data_equip_desc?.trim() &&
+            !equipmentNameUnresolved(updated.data_equip_name) &&
+            (!control.name || control.name === updated.data_equip_name) &&
+            (!attributes.data_equip_desc || attributes.data_equip_desc === updated.data_equip_desc)
+          ) {
+            Object.assign(attributes, updated);
+            snapshot.items.push(itemFromAttributes(updated, index));
+            continue;
+          }
+          if (
+            !tip ||
+            current.detail.tabs[0].tooltips.length !== 1 ||
+            current.detail.tabs[0].tooltips[0] !== tip
+          )
+            throw missing();
+          const empty = emptyChildSkillLabel(attributes, tip);
+          if (empty) {
+            (snapshot.emptyChildSkillSlots ??= []).push({
+              index: childSlot,
+              label: empty,
+              source: "tooltip",
+            });
+            continue;
+          }
+          const skill = childSkillFromTooltip(attributes, tip);
+          if (!skill) throw missing();
+          snapshot.items.push({
+            ...itemFromAttributes(
+              { ...attributes, data_equip_name: skill.name, data_equip_desc: skill.description },
+              index,
+            ),
+            tooltip: tip,
+            nameSource: control.name ? "element" : "tooltip",
+            readSources: {
+              name: control.name ? "element-attributes" : "tooltip",
+              description: "tooltip",
+            },
+          });
+          continue;
+        }
         const unnamedPetAccessory =
           pet &&
           control?.location === "RolePetShipin" &&
@@ -284,7 +395,7 @@ export async function collectNativeDetail(
     }
     snapshot.itemsCollectedAt = new Date().toISOString();
   };
-  const capture = async (name: string, child = false) => {
+  const capture = async (name: string, childIndex?: number) => {
     if (!identity(current) || !current.detail || current.loading || current.access !== "normal")
       throw new UnsupportedAdapterOperation("当前商品身份和详情快照读取");
     if (initialRevision && current.productRevision !== initialRevision) {
@@ -305,23 +416,31 @@ export async function collectNativeDetail(
     }
     snapshot.collectedAt = new Date().toISOString();
     tabs.push(snapshot);
-    if ((name === "召唤兽/孩子" || child) && current.controls?.pets.length && current.petProof) {
+    let elements = snapshot.elements;
+    if (name === "召唤兽/孩子" && current.controls?.children.length) {
+      // With no pets the website initially shows the first child in the overview.
+      // Read those skills only once, on the verified child panel below.
+      elements = elements.filter((entry) => !isChildSkillIcon(entry));
+    }
+    if (
+      (name === "召唤兽/孩子" || childIndex !== undefined) &&
+      current.controls?.pets.length &&
+      current.petProof
+    ) {
       // The selected pet's panel can stay visible while a child's own panel is open.
       const petIcons = new Set(
         current.petProof.elements
           .filter(
             (entry) =>
-              !child ||
+              childIndex === undefined ||
               /^RolePet(?:Skill|Equips|Shipin|Neidan)/i.test(entry.data_equip_location || ""),
           )
           .map((entry) => entry.data_cbg_observed_index)
           .filter(Boolean),
       );
-      await inspect(
-        snapshot,
-        snapshot.elements.filter((entry) => !petIcons.has(entry.data_cbg_observed_index)),
-      );
-    } else await inspect(snapshot);
+      elements = elements.filter((entry) => !petIcons.has(entry.data_cbg_observed_index));
+    }
+    await inspect(snapshot, elements, false, childIndex);
     return snapshot;
   };
   try {
@@ -410,6 +529,8 @@ export async function collectNativeDetail(
         current = await io.query({ kind: "detail-tab", name }, { kind: "changed" }, signal);
         attempt.actionId = current.context.actionId;
         if (name === "召唤兽/孩子") petCount = current.controls?.petCount ?? null;
+        const children = name === "召唤兽/孩子" ? (current.controls?.children ?? []) : [];
+        const previewChild = current.controls?.selectedChild;
         const snapshot = await capture(name);
         attempt.read = true;
         if (name === "召唤兽/孩子") {
@@ -503,13 +624,41 @@ export async function collectNativeDetail(
             );
             await capture(`${name} / 第${entry.index + 1}只`);
           }
-        for (const entry of current.controls?.children || []) {
-          current = await io.query(
-            { kind: "detail-entry", section: "child", ...entry },
-            { kind: "changed" },
-            signal,
+        const rosterMatches = () =>
+          current.detail?.tabs[0]?.name === name &&
+          current.controls?.children.length === children.length &&
+          children.every(
+            (child, i) =>
+              child.index === current.controls?.children[i].index &&
+              child.name === current.controls?.children[i].name,
           );
-          await capture(`${name} / ${entry.name}`, true);
+        for (const entry of children) {
+          signal.throwIfAborted();
+          if (!rosterMatches()) throw new LocalDetailReadError("孩子入口已变化，停止本标签读取");
+          try {
+            current = await io.query(
+              { kind: "detail-entry", section: "child", ...entry },
+              { kind: "changed" },
+              signal,
+            );
+            if (!rosterMatches() || current.controls?.selectedChild !== entry.index)
+              throw new LocalDetailReadError(`${entry.name}的选中状态未确认`);
+            if (previewChild === entry.index) {
+              const preview = snapshot.elements.filter(isChildSkillIcon);
+              const slots = current.detail?.tabs[0]?.elements.filter(isChildSkillIcon) || [];
+              if (
+                slots.length < preview.length ||
+                preview.some(
+                  (slot, i) =>
+                    slot.data_equip_name && slot.data_equip_name !== slots[i]?.data_equip_name,
+                )
+              )
+                throw new LocalDetailReadError(`${entry.name}的技能栏与概览不一致`);
+            }
+            await capture(`${name} / ${entry.name}`, entry.index);
+          } catch (error) {
+            await recordLocalIssue(error);
+          }
         }
       } catch (error) {
         await recordLocalIssue(error);

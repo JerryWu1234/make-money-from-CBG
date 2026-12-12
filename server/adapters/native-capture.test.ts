@@ -197,6 +197,140 @@ describe("native plain-data complete capture contract", () => {
     expect(result.equipmentCapture?.emptyProof).toBe("explicit-text");
     expect(result.petCapture?.complete).toBe(true);
   });
+  it.each([
+    "rerender",
+    "hover-refresh",
+    "tooltip",
+    "empty-label",
+    "empty-tooltip",
+    "no-tooltip",
+    "old-action",
+    "different-image",
+    "wrong-child",
+    "unbound",
+    "lost-slot",
+  ])("reads the child panel before deciding a blank fifth skill (%s)", async (mode) => {
+    const f = fixture();
+    const query = f.io.query.bind(f.io);
+    const visited: string[] = [];
+    const web = (value: PageSnapshot): PageSnapshot => ({
+      ...value,
+      url: "https://xyq.cbg.163.com/web/equip/1/child-fixture",
+      webRoleDetailReady: true,
+    });
+    const names = ["偷袭", "金仙秘术", "龙卷雨击", "龙腾", ""];
+    const requests: string[] = [];
+    let latest = web(f.snapshot());
+    f.io.observer.snapshot = async () => latest;
+    f.io.query = async (...args) => {
+      const target = args[0];
+      if (target.kind === "detail-tab") visited.push(target.name);
+      const value = (latest = web(await query(...args)));
+      const tab = value.detail!.tabs[0];
+      if (tab.name !== "召唤兽/孩子") return value;
+      if (target.kind === "detail-entry") {
+        expect(target.section).toBe("child");
+        requests.push("select");
+      }
+      const controls = value.controls!;
+      controls.children = [{ index: 0, name: "孩子1" }];
+      controls.selectedChild = 0;
+      tab.elements = [
+        { data_idx: "0", data_equip_location: "RoleChilds", data_cbg_observed_index: "0" },
+      ];
+      controls.items = [{ index: 0, name: "", location: "RoleChilds", modelId: "" }];
+      for (const [i, original] of names.entries()) {
+        const index = i + 1;
+        if (mode === "lost-slot" && !original && requests.length) continue;
+        const name = !original && mode === "rerender" && requests.length ? "治疗" : original;
+        tab.elements.push({
+          data_cbg_observed_index: String(index),
+          data_equip_location: "child_skill_table",
+          data_equip_name: name,
+          data_equip_desc: name ? "技能说明" : "",
+          data_tip_box: "RoleSkillTipsBox",
+          ...(!name && mode === "empty-label" ? { "aria-label": "空技能格" } : {}),
+        });
+        controls.items.push({
+          index,
+          name,
+          location: "child_skill_table",
+          modelId: "",
+          childSkill: mode === "unbound" ? undefined : { childIndex: 0, token: "skill-" + index },
+        });
+      }
+      if (target.kind === "inspect-item") {
+        requests.push("hover");
+        expect(target).toMatchObject({
+          index: 5,
+          location: "child_skill_table",
+          name: "",
+          childSkill: { childIndex: 0, token: "skill-5" },
+        });
+        if (mode === "different-image") controls.items[5].childSkill!.token = "different";
+        if (mode === "wrong-child") controls.selectedChild = 1;
+        const tip = mode === "empty-tooltip" ? "空技能槽" : "治疗\n恢复气血";
+        if (mode === "hover-refresh") {
+          tab.elements[5].data_equip_name = "治疗";
+          tab.elements[5].data_equip_desc = "技能说明";
+        }
+        tab.tooltips = [tip];
+        value.targetObservation = {
+          actionId: mode === "old-action" ? "previous" : value.context.actionId!,
+          rect: { x: 50, y: 60, width: 30, height: 30 },
+          childSkillTooltip: mode === "no-tooltip" || mode === "hover-refresh" ? undefined : tip,
+        };
+      }
+      return value;
+    };
+    const result = await collectNativeDetail(f.io, f.listing, new AbortController().signal).catch(
+      (error: unknown) => {
+        if (!(error instanceof IncompleteCaptureError)) throw error;
+        return error;
+      },
+    );
+    expect(visited).toEqual(MAIN_TABS);
+    expect(requests).toEqual(
+      ["rerender", "empty-label", "unbound", "lost-slot"].includes(mode)
+        ? ["select"]
+        : ["select", "hover"],
+    );
+    const success = [
+      "rerender",
+      "hover-refresh",
+      "tooltip",
+      "empty-label",
+      "empty-tooltip",
+    ].includes(mode);
+    expect(result instanceof IncompleteCaptureError).toBe(!success);
+    const detail = result instanceof IncompleteCaptureError ? result.detail : result;
+    const panel = detail.tabs.find((t) => t.name === "召唤兽/孩子 / 孩子1");
+    expect(detail.nativeTabCapture?.attempts).toHaveLength(7);
+    if (!success) {
+      expect(detail.nativeTabCapture?.attempts[3].issue).toContain(
+        mode === "lost-slot" ? "概览" : "第5个技能",
+      );
+      expect(detail.petCapture?.complete).toBe(false);
+      return;
+    }
+    expect(captureIssues(detail, true, true, f.listing)).toEqual([]);
+    expect(panel!.items!.slice(0, 4).map((item) => item.name)).toEqual(names.slice(0, 4));
+    if (mode.startsWith("empty")) {
+      expect(panel!.items).toHaveLength(4);
+      expect(panel?.emptyChildSkillSlots).toMatchObject([{ index: 5 }]);
+      expect(detail.sourceEvidence?.fields).toContainEqual({
+        path: "tabs.召唤兽/孩子 / 孩子1.emptyChildSkillSlots[0].label",
+        source: mode === "empty-label" ? "element-attributes" : "tooltip",
+        state: "explicit-empty",
+      });
+    } else {
+      expect(panel!.items![4]).toMatchObject({
+        name: "治疗",
+        description: mode === "tooltip" ? "恢复气血" : "技能说明",
+      });
+      if (mode === "tooltip") expect(panel!.items![4].nameSource).toBe("tooltip");
+    }
+  });
   it.each(["direct", "tooltip", "unrelated"])(
     "reads a pet accessory (%s) through the verified selection without reading its duplicate",
     async (source) => {
@@ -245,6 +379,7 @@ describe("native plain-data complete capture contract", () => {
         selectedPet ||= target.kind === "detail-entry" && target.section === "pet";
         selectedChild ||= target.kind === "detail-entry" && target.section === "child";
         if (source === "direct") value.controls!.children = [{ index: 0, name: "孩子1" }];
+        if (selectedChild) value.controls!.selectedChild = 0;
         value.detail.tabs[0].elements = selectedChild
           ? [accessory, mirroredSkill, childSkill]
           : [accessory];

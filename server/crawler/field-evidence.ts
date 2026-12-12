@@ -83,6 +83,8 @@ export function fieldEvidence(tabs: TabSnapshot[], valuation?: ValuationCapture)
   for (const tab of tabs) {
     const path = `tabs.${tab.name}`;
     add(path + ".text", "visible-text", tab.text);
+    for (const [index, slot] of (tab.emptyChildSkillSlots || []).entries())
+      add(`${path}.emptyChildSkillSlots[${index}].label`, slot.source, slot.label, true);
     if (["坐骑", "锦衣/外观", "玩家之家"].includes(tab.name)) {
       const text = tab.contentText?.trim() || "";
       const unavailable =

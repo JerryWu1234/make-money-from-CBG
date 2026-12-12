@@ -949,6 +949,87 @@ describe("extension-native runtime fences and observation", () => {
       f.db.close();
     },
   );
+  it("reselects an incomplete child and rejects tooltip receipts for a different image", async () => {
+    vi.useFakeTimers();
+    const f = fixture();
+    await f.bind();
+    const url = "https://xyq.cbg.163.com/web/equip/1/fixture";
+    const skill = { childIndex: 0, token: "skill-token" };
+    const item = {
+      index: 0,
+      name: "",
+      location: "child_skill_table",
+      modelId: "",
+      childSkill: skill,
+    };
+    const selected = {
+      ...f.base(),
+      url,
+      listing: undefined,
+      productIdentity: { serverId: "1", eid: "fixture" },
+      productRevision: "same-role",
+      controls: { selectedChild: 0, items: [item] },
+      detail: {
+        url,
+        tabs: [
+          {
+            name: "召唤兽/孩子",
+            elements: [
+              {
+                data_equip_location: "child_skill_table",
+                data_tip_box: "RoleSkillTipsBox",
+                data_equip_name: "",
+                data_equip_desc: "",
+              },
+            ],
+            tooltips: [],
+          },
+        ],
+      },
+    };
+    await f.receive("snapshot", selected);
+    for (const [actionId, target] of [
+      ["select", { kind: "detail-entry", section: "child", name: "孩子1", index: 0 }],
+      ["hover", { kind: "inspect-item", ...item }],
+    ] as const) {
+      const plan: ActionPlan = {
+        ...(await f.runtime.snapshot()).context,
+        actionId,
+        target,
+        expected: { kind: "changed" },
+      };
+      const operation = f.runtime.execute(plan);
+      await vi.advanceTimersByTimeAsync(1);
+      await f.internals.receive({ kind: "input-result", actionId, ok: true, posted: true });
+      await vi.advanceTimersByTimeAsync(1);
+      const value = {
+        ...selected,
+        observedAt: new Date().toISOString(),
+        revision: actionId,
+        actionContext: plan,
+        targetObservation: {
+          actionId,
+          rect: { x: 0, y: 0, width: 30, height: 30 },
+          childSkillTooltip: "治疗\n恢复气血",
+        },
+      };
+      if (actionId === "hover") {
+        await f.receive("snapshot", {
+          ...value,
+          revision: "wrong",
+          controls: {
+            selectedChild: 0,
+            items: [{ ...item, childSkill: { ...skill, token: "other" } }],
+          },
+        });
+      }
+      await f.receive("snapshot", value);
+      await expect(operation).resolves.toMatchObject({ revision: actionId });
+    }
+    expect(f.dispatches()).toBe(2);
+    expect(f.risks).toHaveLength(0);
+    f.db.close();
+  });
   it("observes an unnamed pet accessory hover without assuming a tooltip exists", async () => {
     vi.useFakeTimers();
     const f = fixture();
