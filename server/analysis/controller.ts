@@ -78,14 +78,38 @@ export async function analysisOverviewAsync(
   options: Parameters<AnalysisStore["overview"]>[0],
   signal?: AbortSignal,
 ) {
-  service().store.recover();
-  const profile = loadProfile(service().store.db, PROMPT_FILE, { allowExpiredMarket: true });
   const store = service().store;
-  const file = String(store.db.prepare("PRAGMA database_list").get()?.file || "");
-  const overview = file
-    ? await overviewOffThread(file, { ...options, currentProfile: profile }, signal)
-    : await store.overviewAsync({ ...options, currentProfile: profile }, signal);
+  store.recover();
+  const profile = loadProfile(store.db, PROMPT_FILE, { allowExpiredMarket: true });
+  const overview = await readOverview(store, { ...options, currentProfile: profile }, signal);
   return { ...overview, ...store.progress(options), ...overviewStatus(profile) };
+}
+function readOverview(
+  store: AnalysisStore,
+  options: Parameters<AnalysisStore["overview"]>[0],
+  signal?: AbortSignal,
+): ReturnType<AnalysisStore["overviewAsync"]> {
+  const file = String(store.db.prepare("PRAGMA database_list").get()?.file || "");
+  return file ? overviewOffThread(file, options, signal) : store.overviewAsync(options, signal);
+}
+
+export async function pendingRecommendationEmail(recipientHash: string, signal: AbortSignal) {
+  const store = service().store;
+  const currentProfile = loadProfile(store.db, PROMPT_FILE, { allowExpiredMarket: true });
+  const { ranking } = await readOverview(
+    store,
+    {
+      currentProfile,
+      unsentFor: recipientHash,
+      summary: true,
+      includeRecords: false,
+      includeResults: false,
+      scope: "complete",
+    },
+    signal,
+  );
+  const keys = ranking.map((item) => item.key);
+  return { ranking, markSent: () => store.markRecommendationsEmailed(recipientHash, keys) };
 }
 export function analysisProgress(options: Parameters<AnalysisStore["progress"]>[0]) {
   const current = service();

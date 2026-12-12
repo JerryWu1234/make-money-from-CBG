@@ -1,5 +1,6 @@
 import { crawlActivity, stopCrawl } from "./crawler/controller";
 import { shutdownScanSchedule } from "./crawler/schedule";
+import { shutdownEmailNotifications } from "./notifications/service";
 import { shutdownAnalysis } from "./analysis/controller";
 import { shutdownAiConnections, stopAiConnectionRequests } from "./ai-connection";
 import { beginServiceShutdown } from "./service-lifecycle";
@@ -13,10 +14,12 @@ export async function shutdownLocalService() {
   const cancellation = stopAiConnectionRequests();
   // 先禁止定时器发起新任务，再让采集和分析各自保存退出状态、释放租约。
   const schedule = shutdownScanSchedule();
+  const email = shutdownEmailNotifications();
   const capture = crawlActivity();
   stopCrawl();
   const results = await Promise.allSettled([
     schedule,
+    email,
     capture?.completion,
     shutdownAnalysis(),
     cancellation,

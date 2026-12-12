@@ -273,6 +273,10 @@ export class AnalysisStore {
     CREATE INDEX IF NOT EXISTS analysis_completed_listings ON analysis_tasks(listing_key,completed_at DESC,id DESC,run_id)
       WHERE status='completed' AND result_json IS NOT NULL;
     CREATE TABLE IF NOT EXISTS recommendation_views (listing_key TEXT PRIMARY KEY, viewed_at TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS recommendation_email_sent (
+      recipient_hash TEXT NOT NULL, listing_key TEXT NOT NULL, sent_at TEXT NOT NULL,
+      PRIMARY KEY(recipient_hash,listing_key)
+    );
     CREATE TABLE IF NOT EXISTS analysis_attempts (
       id TEXT PRIMARY KEY, task_id TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL,
       finished_at TEXT, raw_response TEXT, usage_json TEXT, error TEXT
@@ -1810,6 +1814,12 @@ export class AnalysisStore {
       valuation: row.state === "completed" ? overviewResult(result, summary)?.valuation : undefined,
     };
   }
+  markRecommendationsEmailed(recipientHash: string, keys: string[]) {
+    this.db
+      .prepare(`INSERT OR IGNORE INTO recommendation_email_sent (recipient_hash,listing_key,sent_at)
+        SELECT ?,l.key,? FROM json_each(?) k JOIN listings l ON l.key=k.value`)
+      .run(recipientHash, now(), JSON.stringify(keys));
+  }
   markRecommendationViewed(key: unknown) {
     if (typeof key !== "string" || !key || key !== key.trim() || key.length > 100)
       throw new Error("商品编号无效");
@@ -1884,6 +1894,8 @@ export class AnalysisStore {
       page?: number;
       resultsPage?: number;
       rankingPage?: number;
+      // Internal only. Filter the complete visible ranking before taking a mail batch.
+      unsentFor?: string;
       currentProfile?: AnalysisProfile;
       search?: string;
       filter?: string;
@@ -2145,8 +2157,18 @@ export class AnalysisStore {
         if (row.viewed_at) hiddenTotal++;
         return options.showViewed || !row.viewed_at;
       });
-      const rankingTotal = validRanking.length;
-      const rankingTotalPages = Math.max(1, Math.ceil(rankingTotal / 20));
+      const sent = options.unsentFor
+        ? new Set(
+            this.db
+              .prepare("SELECT listing_key FROM recommendation_email_sent WHERE recipient_hash=?")
+              .all(options.unsentFor)
+              .map((row) => row.listing_key),
+          )
+        : null;
+      const visible = sent ? validRanking.filter(({ key }) => !sent.has(key)) : validRanking;
+      const pageSize = sent ? 50 : 20;
+      const rankingTotal = visible.length;
+      const rankingTotalPages = Math.max(1, Math.ceil(rankingTotal / pageSize));
       const requestedPage = Number.isFinite(options.rankingPage)
         ? Math.trunc(options.rankingPage!)
         : 1;
@@ -2158,7 +2180,7 @@ export class AnalysisStore {
         eligibleTotal,
         hiddenTotal,
       };
-      for (const entry of validRanking.slice((rankingPage - 1) * 20, rankingPage * 20)) {
+      for (const entry of visible.slice((rankingPage - 1) * pageSize, rankingPage * pageSize)) {
         const row = rankedProduct.get(entry.key, entry.taskId, ...sourceValues);
         const { cached } = entry;
         if (!row || row.state !== "completed" || signature(row) !== entry.signature) continue;

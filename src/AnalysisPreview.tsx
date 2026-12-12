@@ -13,6 +13,7 @@ import { AiConnectionControl } from "./AiConnectionControl";
 import { AssetCounts, EquipmentSummary } from "./AssetCounts";
 import { AnalysisResultDrawer } from "./AnalysisResultDrawer";
 import { AnalysisSettings, type AnalysisSettingsDraft } from "./AnalysisSettings";
+import { EmailNotificationButton } from "./EmailNotifications";
 import { SqliteDataCleanup } from "./SqliteDataCleanup";
 import {
   valuationDecisionLabel,
@@ -475,6 +476,7 @@ export function AnalysisPreview() {
               >
                 分析设置
               </button>
+              <EmailNotificationButton />
               {active && (
                 <button
                   className="analysis-button analysis-button-stop"

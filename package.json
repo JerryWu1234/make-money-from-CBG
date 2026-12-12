@@ -16,7 +16,9 @@
   "dependencies": {
     "@earendil-works/pi-agent-core": "0.99.1",
     "@earendil-works/pi-ai": "0.99.1",
+    "@napi-rs/keyring": "^2.1.2",
     "@openai/codex-sdk": "0.161.0",
+    "nodemailer": "^10.6.6",
     "playwright-core": "^1.63.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
