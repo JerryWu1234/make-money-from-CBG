@@ -30,6 +30,9 @@ export function App() {
   const [starting, setStarting] = useState(false);
   const [browserMode, setBrowserMode] = useState<BrowserMode>("dedicated");
   const [accessAdapter, setAccessAdapter] = useState<AccessAdapter>("playwright");
+  const [setupOpen, setSetupOpen] = useState(
+    () => new URLSearchParams(location.search).get("setup") === "extension",
+  );
   const [browserSettingsBusy, setBrowserSettingsBusy] = useState(true);
   const browserSettingsBusyRef = useRef(true);
   const active = useRef<AbortController | null>(null);
@@ -116,6 +119,7 @@ export function App() {
       active.current = null;
       startingRef.current = false;
       setStarting(false);
+      lastStatusJson.current = "";
       setResult(null);
       setTransportError(null);
       await request();
@@ -142,6 +146,9 @@ export function App() {
   }, [request]);
 
   const nativeMode = accessAdapter === "extension-native";
+  const nativeConnected =
+    nativeMode && result?.connected === true && !result.error && !transportError;
+  const offerNativeOpen = nativeConnected && !result.url && !result.isLoggedIn;
   const step = result?.workflowStep || "idle";
   const running = result?.running === true;
   const querying = running;
@@ -153,15 +160,33 @@ export function App() {
       nativeOpenRequested.current = false;
       return;
     }
-    if (browserSettingsBusy || running || crawling || nativeOpenRequested.current || !result)
-      return;
-    if (result.url || result.isLoggedIn || result.workflowStep === "completed") {
+    if (setupOpen) {
       nativeOpenRequested.current = true;
       return;
     }
+    if (
+      browserSettingsBusy ||
+      running ||
+      crawling ||
+      nativeOpenRequested.current ||
+      transportError ||
+      !result?.connected ||
+      result.error
+    )
+      return;
     nativeOpenRequested.current = true;
+    if (result.url || result.isLoggedIn || result.workflowStep === "completed") return;
     void request(true, true);
-  }, [nativeMode, browserSettingsBusy, running, crawling, result, request]);
+  }, [
+    nativeMode,
+    browserSettingsBusy,
+    running,
+    crawling,
+    request,
+    setupOpen,
+    transportError,
+    result,
+  ]);
 
   return (
     <main className="container container-results">
@@ -222,19 +247,22 @@ export function App() {
                 })}
               </section>
             )}
-            {(!nativeMode || transportError || result?.error || !result?.url) && (
+            {(!nativeMode || transportError || result?.error || offerNativeOpen) && (
               <button
                 id="open-cbg-btn"
                 className="btn-primary"
                 disabled={browserSettingsBusy || starting || querying || crawling}
-                onClick={() => void request(true)}
+                onClick={() => {
+                  if (nativeMode) nativeOpenRequested.current = true;
+                  void request(!nativeMode || offerNativeOpen);
+                }}
               >
                 {nativeMode
-                  ? !result?.url && !transportError && !result?.error
+                  ? offerNativeOpen
                     ? starting
                       ? "正在打开…"
                       : "打开藏宝阁页面"
-                    : "重新打开藏宝阁首页"
+                    : "重新检查连接"
                   : starting
                     ? "正在开始…"
                     : querying
@@ -248,7 +276,7 @@ export function App() {
             )}
             <p className="status-note">
               {nativeMode ? (
-                "扩展会绑定当前藏宝阁页面并回显连接、登录状态。登录后可直接点击“开始采集详情”自动完成全服搜索。"
+                "扩展会自动绑定藏宝阁页面，无需点击扩展或开始查询。登录后点击「开始采集详情」即可自动完成全服搜索。连接有问题时，请打开「扩展安装与权限」。"
               ) : (
                 <>
                   {result?.workPagesVisible
@@ -322,6 +350,17 @@ export function App() {
           </div>
           <aside className="workspace-browser-options" aria-label="浏览器设置">
             <BrowserSettings
+              setupOpen={setupOpen}
+              nativeLoggedIn={nativeConnected && result.isLoggedIn === true}
+              onSetupOpen={(open) => {
+                setSetupOpen(open);
+                if (open) return;
+                const url = new URL(location.href);
+                if (url.searchParams.get("setup") === "extension") {
+                  url.searchParams.delete("setup");
+                  history.replaceState(history.state, "", url);
+                }
+              }}
               active={starting || running || crawling}
               onBusy={setSettingsBusy}
               onMode={setBrowserMode}
@@ -338,12 +377,22 @@ export function App() {
             !running &&
             !transportError &&
             !result?.error &&
-            (nativeMode || completed)
+            (nativeMode ? nativeConnected : completed)
           }
-          canPrepare={nativeMode && !browserSettingsBusy && !running}
+          canPrepare={nativeConnected && !browserSettingsBusy && !running}
           onRunning={setCrawling}
-          onPrepare={browserSettingsBusy ? undefined : () => request(true)}
-          preparationError={starting || running ? null : transportError || result?.error?.message}
+          onPrepare={
+            browserSettingsBusy || (nativeMode && !nativeConnected)
+              ? undefined
+              : () => request(true)
+          }
+          preparationError={
+            setupOpen
+              ? "已取消等待中的采集准备，请完成扩展设置后手动开始采集。"
+              : starting || running
+                ? null
+                : transportError || result?.error?.message
+          }
         />
       </div>
     </main>

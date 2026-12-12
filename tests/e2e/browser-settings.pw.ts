@@ -198,6 +198,127 @@ async function mount(
 }
 
 const cdpOption = (page: Page) => page.getByRole("checkbox", { name: /^使用日常 Chrome/ });
+test("扩展安装、系统授权复查、暂停与更新均不启动采集", async ({ page }, testInfo) => {
+  const state = await mount(page);
+  const actions: string[] = [];
+  const disk = {
+    state: "missing",
+    version: "1.2.0",
+    revision: "1".repeat(64),
+    extensionId: "a".repeat(32),
+    chrome: true,
+    extension: "/Users/example/Library/Application Support/CBGAccess/extension",
+    node: "/Users/example/.vite-plus/js_runtime/node/26.15.0/bin/node",
+    socketPath: "/Users/example/project/data/cbg-access.sock",
+    previousSocket: "",
+    otherId: false,
+  };
+  const check = {
+    connection: "offline",
+    page: undefined as string | undefined,
+    permissions: { accessibility: true, inputMonitoring: false, inputMonitorActive: false },
+  };
+  let busy = false;
+  await page.route("**/api/browser/extension-setup**", (route) => {
+    const req = route.request();
+    expect(req.headers()["x-cbg-setup"]).toBe("1");
+    if (req.method() === "POST") {
+      const body = req.postDataJSON();
+      actions.push(body.action);
+      if (body.action === "install") {
+        expect(body.revision).toBe(disk.revision);
+        if (disk.previousSocket) expect(body.confirmMigration).toBe(true);
+        disk.state = "current";
+        disk.previousSocket = "";
+      }
+      return route.fulfill({ json: { ok: true } });
+    }
+    return route.fulfill({
+      json: {
+        disk,
+        enabled: state.accessAdapter === "extension-native",
+        busy,
+        check: state.accessAdapter === "extension-native" && !busy ? check : undefined,
+      },
+    });
+  });
+  const dialog = page.getByRole("dialog", { name: "扩展安装与权限" });
+  const button = (name: string) => dialog.getByRole("button", { name, exact: true });
+  const refresh = () => button("重新检测").click();
+  await page.getByRole("button", { name: "扩展安装与权限" }).click();
+  await button("准备安装").click();
+  expect(actions).toEqual([]);
+  await button("确认安装").click();
+  await expect(button("启用扩展通路并检测")).toBeVisible();
+  expect(state.saves).toHaveLength(0);
+  await dialog.screenshot({ path: testInfo.outputPath("installation.png") });
+  check.connection = "monitor-failed";
+  await button("启用扩展通路并检测").click();
+  await expect(button("前往输入监控")).toBeEnabled();
+  expect(state.opens).toBe(0);
+  await dialog.screenshot({ path: testInfo.outputPath("permissions.png") });
+  await button("前往输入监控").click();
+  await expect(dialog.getByText("待授权", { exact: true })).toBeVisible();
+  await expect(button("重新检测")).toBeEnabled();
+  check.connection = "online";
+  check.page = "paused";
+  check.permissions.inputMonitoring = true;
+  check.permissions.inputMonitorActive = true;
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(dialog.getByText("已手动暂停", { exact: true })).toBeVisible();
+  check.page = "refresh";
+  await refresh();
+  await expect(dialog.getByText("待刷新", { exact: true })).toBeVisible();
+  check.page = "logged-in";
+  state.ready = true;
+  await refresh();
+  await expect(dialog.getByText(/扩展已就绪/)).toBeVisible();
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "扩展已就绪 · 管理" }).click();
+  disk.state = "update";
+  disk.previousSocket = "/Users/example/old-project/data/cbg-access.sock";
+  busy = true;
+  await refresh();
+  await expect(button("更新组件")).toBeDisabled();
+  busy = false;
+  await refresh();
+  await button("更新组件").click();
+  await expect(dialog.getByText(disk.previousSocket)).toBeVisible();
+  await page.setViewportSize({ width: 360, height: 800 });
+  expect(await dialog.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
+  await button("确认迁移并安装").click();
+  await expect(dialog.getByText(/扩展已就绪/)).toBeVisible();
+  expect(actions).toEqual(["install", "monitoring", "install"]);
+  expect(state.opens).toBe(0);
+  expect(state.captureStarts).toBe(0);
+});
+
+test("从分析页进入扩展面板时只检查状态，关闭后不会补开官网", async ({ page }) => {
+  const state = await mount(page, { accessAdapter: "extension-native" });
+  await page.route("**/api/browser/extension-setup**", (route) => {
+    expect(route.request().method()).toBe("GET");
+    return route.fulfill({
+      json: {
+        enabled: true,
+        busy: false,
+        disk: { state: "current", revision: "1".repeat(64), chrome: true, version: "1.2.0" },
+        check: { connection: "online", page: "closed" },
+      },
+    });
+  });
+  state.statusOverride = { connected: true, url: "", isLoggedIn: false };
+  await page.goto("http://browser-settings.test/?setup=extension");
+  const dialog = page.getByRole("dialog", { name: "扩展安装与权限" });
+  await expect(dialog.getByRole("button", { name: "打开藏宝阁" })).toBeVisible();
+  await dialog.getByRole("button", { name: "关闭扩展设置" }).click();
+  await expect(page).toHaveURL("http://browser-settings.test/");
+  const before = state.statusReads;
+  await expect.poll(() => state.statusReads).toBeGreaterThan(before);
+  expect(state.opens).toBe(0);
+  expect(state.saves).toHaveLength(0);
+  expect(state.captureStarts).toBe(0);
+});
+
 const previewOption = (page: Page) => page.getByRole("checkbox", { name: /^显示操作过程/ });
 
 for (const mode of ["dedicated", "daily"] as const) {
@@ -442,6 +563,37 @@ test("切到扩展通路后旧浏览器就绪状态失效，等待自动观察�
   await expect(capture).toBeEnabled();
   expect(state.opens).toBe(0);
   expect(state.captureStarts).toBe(0);
+});
+
+test("开启设置会取消等待中的采集准备，登录后仍需明确开始", async ({ page }) => {
+  const state = await mount(page, { accessAdapter: "extension-native", checkpoint: false });
+  state.statusOverride = { connected: true, url: "https://xyq.cbg.163.com/", isLoggedIn: false };
+  const start = page.getByRole("button", { name: "开始采集详情", exact: true });
+  await expect(start).toBeEnabled();
+  await start.click();
+  await expect(page.getByRole("button", { name: "取消继续采集" })).toBeVisible();
+  state.queryRunning = false;
+  await page.route("**/api/browser/extension-setup**", (route) =>
+    route.fulfill({
+      json: {
+        enabled: true,
+        busy: false,
+        disk: { state: "missing", chrome: true, revision: "1".repeat(64) },
+      },
+    }),
+  );
+  await page.getByRole("button", { name: "扩展安装与权限" }).click();
+  await page.getByRole("button", { name: "关闭扩展设置" }).click();
+  state.statusOverride = {
+    connected: true,
+    url: "https://xyq.cbg.163.com/",
+    isLoggedIn: true,
+    loginStatus: "logged_in",
+  };
+  await expect(page.getByText("已登录，可直接开始采集", { exact: true })).toBeVisible();
+  expect(state.captureStarts).toBe(0);
+  await start.click();
+  await expect.poll(() => state.captureStarts).toBe(1);
 });
 
 test("扩展连接检查只读取状态，不发起恢复或业务查询", async ({ page }) => {

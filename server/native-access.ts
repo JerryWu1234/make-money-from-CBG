@@ -57,6 +57,13 @@ function activeFence(db: DatabaseSync, governor: ReturnType<typeof officialGover
 export function nativeAccessStatus() {
   return cache.adapter?.status();
 }
+export function nativeSetupStatus(expected: {
+  extensionId: string;
+  extensionBuild: string;
+  hostBuild: string;
+}) {
+  return cache.adapter?.setupStatus(expected);
+}
 export async function nativeAccess(db?: DatabaseSync) {
   if (!cache.adapter) {
     if (!db) db = (await import("./crawler/controller")).crawlDatabase();

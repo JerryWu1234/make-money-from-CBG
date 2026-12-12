@@ -20,6 +20,7 @@ const getRoutes = new Set([
   "/api/access/status",
   "/api/browser/status",
   "/api/browser/settings",
+  "/api/browser/extension-setup",
   "/api/crawl/status",
   "/api/crawl/settings",
   "/api/crawl/role-training-filter",
@@ -49,6 +50,7 @@ const postRoutes = new Set([
   "/api/browser/open",
   "/api/browser/full-search",
   "/api/browser/settings/save",
+  "/api/browser/extension-setup/action",
   "/api/crawl/start",
   "/api/crawl/settings/save",
   "/api/crawl/role-training-filter/save",
@@ -311,6 +313,33 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, next: () => 
     ) {
       res.statusCode = 403;
       res.end(JSON.stringify({ error: "禁止跨域请求" }));
+      return;
+    }
+    if (pathname.startsWith("/api/browser/extension-setup")) {
+      if (
+        !/^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/.test(req.headers.host || "") ||
+        req.headers["x-cbg-setup"] !== "1" ||
+        (req.method === "POST" &&
+          (req.headers.origin !== expectedOrigin ||
+            req.headers["content-type"]?.split(";")[0].trim() !== "application/json"))
+      ) {
+        res.statusCode = 403;
+        res.end(JSON.stringify({ error: "请在本机助手中管理扩展" }));
+        return;
+      }
+      const setup = await import("./extension-setup");
+      try {
+        if (req.method === "POST") {
+          await setup.runSetupAction((await verifyRequestBody(req)) as Record<string, unknown>);
+          res.end(JSON.stringify({ ok: true }));
+        } else {
+          res.end(JSON.stringify(await setup.extensionSetupStatus()));
+        }
+      } catch (error) {
+        res.statusCode =
+          error instanceof Error && error.name === "BrowserSessionBusyError" ? 409 : 400;
+        res.end(JSON.stringify({ error: error instanceof Error ? error.message : "无法检查扩展" }));
+      }
       return;
     }
     if (pathname.startsWith("/api/notifications/email")) {

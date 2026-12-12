@@ -55,7 +55,8 @@ helper.on("error", () => {
   server({ kind: "host-status", stopped: true, reason: "native-helper-unavailable" });
   exit();
 });
-helper.on("exit", () => {
+// Wait for stdout to drain before replacing an input-unavailable report with a generic error.
+helper.on("close", () => {
   if (exiting) return;
   stopped = true;
   server({ kind: "host-status", stopped: true, reason: "native-helper-exited" });
@@ -88,6 +89,7 @@ helper.stdout.on("data", (data) => {
           kind: "host-status",
           stopped: true,
           reason: result.error || "native-helper-unavailable",
+          permissions: result.permissions,
         });
         exit();
         continue;
@@ -179,7 +181,9 @@ const stop = (reason, inputPreemption) => {
     ...(inputPreemption ? { inputPreemption } : {}),
   });
 };
-socket.on("connect", () => server({ kind: "host-hello", version: 1 }));
+socket.on("connect", () =>
+  server({ kind: "host-hello", version: 1, build: config.build, extensionId: config.extensionId }),
+);
 socket.on("data", (data) => {
   if (exiting) return;
   serverBuffer += data;
@@ -190,6 +194,21 @@ socket.on("data", (data) => {
     serverBuffer = serverBuffer.slice(at + 1);
     try {
       const message = JSON.parse(line);
+      if (message.kind === "setup-check") {
+        // Only fixed read-only probes can overlap a task. Do not forward arbitrary fields.
+        const { actionId, command } = message;
+        if (
+          !["status", "setup"].includes(command) ||
+          !/^[a-zA-Z0-9_-]{1,100}$/.test(actionId || "") ||
+          pending.has(actionId) ||
+          pending.size >= 128
+        )
+          continue;
+        pending.set(actionId, { kind: "observe", probeExpires: Date.now() + 3000 });
+        if (command === "status") writeHelper({ command, actionId });
+        else native({ kind: "command", command, actionId });
+        continue;
+      }
       if (message.kind === "ack") native(message);
       else if (message.kind === "activity") {
         try {
@@ -252,7 +271,10 @@ socket.on("data", (data) => {
           !message.plan ||
           !authority.accepts(message.plan) ||
           !/^[a-zA-Z0-9_-]{1,100}$/.test(message.plan.actionId) ||
-          [...pending.values()].some((command) => command.kind !== "activity") ||
+          [...pending.values()].some(
+            (command) =>
+              command.kind !== "activity" && !(command.kind === "observe" && command.probeExpires),
+          ) ||
           stopped
         ) {
           server({
@@ -383,10 +405,14 @@ const exit = () => {
   process.stdin.pause?.();
   process.stdin.destroy?.();
   helper.kill("SIGTERM");
-  socket.destroy();
+  if (socket.writable && !socket.connecting) socket.end();
+  else socket.destroy();
 };
 const activityWatchdog = setInterval(() => {
   try {
+    for (const [id, command] of pending)
+      if (command.kind === "observe" && command.probeExpires && Date.now() >= command.probeExpires)
+        pending.delete(id);
     if (!helperReady && Date.now() >= helperStartupExpiresAt) {
       stop("native-helper-startup-timeout");
       exit();

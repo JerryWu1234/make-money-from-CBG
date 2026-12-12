@@ -2524,6 +2524,12 @@ int main(int argc, const char **argv) {
       return 0;
     }
     signal(SIGUSR1, emergencyStop);
+    // Read from the process Chrome actually launched, even when the tap cannot start.
+    NSDictionary *startupPermissions = @{
+      @"accessibility": @((bool)AXIsProcessTrusted()),
+      @"inputMonitoring": @(CGPreflightListenEventAccess()),
+      @"inputMonitorActive": @NO
+    };
     dispatch_semaphore_t monitorStarted = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 #ifdef CBG_INPUT_TEST_MONITOR
@@ -2577,6 +2583,7 @@ int main(int argc, const char **argv) {
     if (startup != 0 || !inputMonitorActive()) {
       stopped = true;
       writeResult(@{@"kind": @"input-unavailable", @"version": @1,
+        @"permissions": startupPermissions,
         @"error": startup != 0 ? @"input-monitor-startup-timeout" : @"input-monitor-startup-failed"});
       return 1;
     }
