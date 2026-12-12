@@ -11,6 +11,7 @@
     lastPath = location.pathname,
     lastFingerprint = "";
   const nodes = new Map();
+  const childSkillImages = new WeakMap();
   let webRoleIdentities = new WeakMap();
   let stopped = true,
     observing = false,
@@ -110,6 +111,8 @@
         container.getAttribute("data-equip-location") ||
         container.getAttribute("data_equip_location") ||
         container.id;
+    if (result.data_equip_location === "child_skill_table" && el.hasAttribute("aria-label"))
+      result["aria-label"] = el.getAttribute("aria-label");
     const skillRow = el.parentElement;
     if (
       !result.data_equip_level &&
@@ -458,6 +461,46 @@
     );
     return found < 0 ? null : found;
   };
+  // The site can omit both name and model ID. An index alone cannot bind a hover
+  // across a rerender or a change of the selected child.
+  function childSkillImage(node, attributes, children) {
+    if (
+      attributes.data_equip_location !== "child_skill_table" ||
+      attributes.data_tip_box !== "RoleSkillTipsBox" ||
+      !(node instanceof HTMLImageElement) ||
+      !node.closest("#child_skill_table") ||
+      !location.pathname.startsWith("/web/equip/")
+    )
+      return;
+    const childIndex = selected(children);
+    if (childIndex === null || selected(children.filter((_, i) => i !== childIndex)) !== null)
+      return;
+    const portrait = children[childIndex];
+    const src = node.currentSrc || node.src;
+    let existing = childSkillImages.get(node);
+    if (!existing || existing.portrait !== portrait || existing.src !== src) {
+      existing = { portrait, src, token: crypto.randomUUID() };
+      childSkillImages.set(node, existing);
+    }
+    return { childIndex, token: existing.token };
+  }
+  function childSkillTooltip(associated, icons, controls) {
+    const target = associated?.proof.semantic;
+    if (target?.kind !== "inspect-item" || !target.childSkill) return;
+    const binding = controls.items[target.index]?.childSkill;
+    if (
+      !binding ||
+      binding.token !== target.childSkill.token ||
+      binding.childIndex !== target.childSkill.childIndex ||
+      icons[target.index] !== associated.node ||
+      !associated.node.matches(":hover")
+    )
+      return;
+    const tips = [...document.querySelectorAll('[role="tooltip"], [id$="TipsBox"]')].filter(
+      visible,
+    );
+    if (tips.length === 1 && tips[0].id === "RoleSkillTipsBox") return text(tips[0]);
+  }
   const itemNodes = (root) =>
     root
       ? [...root.querySelectorAll("img, [data_equip_name], [data-equip-name]")].filter(
@@ -622,6 +665,7 @@
         name: a.data_equip_name || a.alt || "",
         modelId: a.data_equip_type || "",
         location: a.data_equip_location || "",
+        childSkill: childSkillImage(icons[index], a, childEntries),
       })),
     };
     let petProof;
@@ -1110,6 +1154,7 @@
       targetObservation: targetRect
         ? {
             actionId: actionContext.actionId,
+            childSkillTooltip: childSkillTooltip(associated, icons, controls),
             rect: {
               x: targetRect.x,
               y: targetRect.y,
@@ -1581,8 +1626,19 @@
         node = values[target.index];
       if (!node) throw new Error("stale:item");
       const a = attrs(node);
+      if (target.childSkill) {
+        const binding = childSkillImage(node, a, entries(rootNode(), "child"));
+        if (
+          !binding ||
+          binding.token !== target.childSkill.token ||
+          binding.childIndex !== target.childSkill.childIndex ||
+          [...document.querySelectorAll("#RoleSkillTipsBox")].some(visible)
+        )
+          throw new Error("stale:child-skill");
+      }
       if (
         !target.name &&
+        !target.childSkill &&
         !(
           target.location === "RolePetShipin" &&
           /^\d+$/.test(target.modelId) &&
@@ -1937,7 +1993,11 @@
       }
       if (message.kind === "revalidate" && nodes.get(plan.actionId)?.node !== node)
         throw new Error("stale:node");
-      if (plan.target.kind === "inspect-item" && node instanceof HTMLImageElement) {
+      if (
+        plan.target.kind === "inspect-item" &&
+        !plan.target.childSkill &&
+        node instanceof HTMLImageElement
+      ) {
         const hoverPoint = [0.5, 0.08, 0.92]
           .flatMap((horizontal) =>
             [0.5, 0.08, 0.92].map((vertical) => ({

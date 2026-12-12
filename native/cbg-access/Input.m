@@ -881,6 +881,13 @@ static NSString *officialDetailImageContainer(NSDictionary *target) {
     return @"RoleChilds";
   if ([target[@"kind"] isEqual:@"inspect-item"] && [target[@"location"] isEqual:@"jinjie_skill_grid"])
     return @"jinjie_skill_grid";
+  if ([target[@"kind"] isEqual:@"inspect-item"] && [target[@"location"] isEqual:@"child_skill_table"] &&
+      [target[@"childSkill"] isKindOfClass:NSDictionary.class] &&
+      [target[@"childSkill"][@"childIndex"] isKindOfClass:NSNumber.class] &&
+      [target[@"childSkill"][@"childIndex"] integerValue] >= 0 &&
+      [target[@"childSkill"][@"token"] isKindOfClass:NSString.class] &&
+      [[NSUUID alloc] initWithUUIDString:target[@"childSkill"][@"token"]])
+    return @"child_skill_table";
   if ([target[@"kind"] isEqual:@"inspect-item"] && [target[@"location"] isEqual:@"RolePetShipin"] &&
       [target[@"modelId"] isKindOfClass:NSString.class] &&
       [target[@"modelId"] rangeOfString:@"^[0-9]+$" options:NSRegularExpressionSearch].location != NSNotFound)
@@ -2016,7 +2023,7 @@ static NSString *validateAndExecute(NSDictionary *request) {
              ] containsObject:kind]) {
     NSString *name = target[@"name"];
     bool matched = verifiedTabInWebArea ||
-                   ([name isKindOfClass:NSString.class] && name.length &&
+                   (!target[@"childSkill"] && [name isKindOfClass:NSString.class] && name.length &&
                     [label rangeOfString:name].location != NSNotFound);
     if (!matched && modernDetailTab &&
         CGRectContainsRect(CGRectInset(targetRect, -4, -4),
@@ -2045,7 +2052,8 @@ static NSString *validateAndExecute(NSDictionary *request) {
         [url.path hasPrefix:@"/web/equip/"] && [control[@"tagName"] isEqual:@"IMG"]) {
       NSString *source = entryPortraitSource(proof[@"entryPortrait"], target);
       CGRect imageFrame = targetRect;
-      NSString *verifiedEquipment = equipmentIconSource(proof[@"equipmentIcon"], target);
+      NSString *verifiedEquipment = target[@"childSkill"] ? nil :
+          equipmentIconSource(proof[@"equipmentIcon"], target);
       if (verifiedEquipment) {
         NSDictionary *icon = proof[@"equipmentIcon"];
         if ([icon[@"rect"] isKindOfClass:NSDictionary.class]) {
@@ -2418,6 +2426,13 @@ int main(int argc, const char **argv) {
       return 0;
     }
     if (argc > 1 && strcmp(argv[1], "--self-test") == 0) {
+      NSDictionary *childSkill = @{@"kind": @"inspect-item", @"location": @"child_skill_table",
+                                   @"childSkill": @{@"childIndex": @0, @"token": NSUUID.UUID.UUIDString}};
+      if (![officialDetailImageContainer(childSkill) isEqual:@"child_skill_table"] ||
+          officialDetailImageContainer(@{@"kind": @"inspect-item", @"location": @"child_skill_table"}) ||
+          officialDetailImageContainer(@{@"kind": @"inspect-item", @"location": @"child_skill_table",
+                                         @"childSkill": @{@"childIndex": @0, @"token": @"stale"}}))
+        return 1;
       CGRect mapped, content = CGRectMake(-1400, 80, 1200, 800),
                      css = CGRectMake(10, 20, 30, 40);
       if (!mapCssRect(content, css, 1200, 800, &mapped) ||
@@ -2519,7 +2534,7 @@ int main(int argc, const char **argv) {
         displayScaleMatches(desktop, two, 1, -2) ||
         displayScaleMatches(desktop, two, 0, 2) ||
         displayScaleMatches(desktop, two, 1, NAN)) return 1;
-      puts("native activity, query-field, coordinate and desktop-guard self-tests passed (70 "
+      puts("native activity, query-field, coordinate and desktop-guard self-tests passed (73 "
            "assertions, no input posted)");
       return 0;
     }

@@ -42,7 +42,7 @@ export type NativeSemanticTarget =
   | { kind: "detail-tab"; name: string }
   | { kind: "detail-subtab"; parent: string; name: string }
   | { kind: "detail-entry"; section: "pet" | "mount" | "child"; index: number; name: string }
-  | { kind: "inspect-item"; index: number; name: string; modelId: string; location: string }
+  | ({ kind: "inspect-item" } & ItemControl)
   | { kind: "dismiss-detail-tooltip" }
   | { kind: "market-entry"; category: MarketCategory }
   | { kind: "market-field"; field: string; value: string }
@@ -66,6 +66,14 @@ export type NativeSemanticTarget =
       value: string;
     }
   | { kind: "sort"; value: string };
+interface ItemControl {
+  index: number;
+  name: string;
+  modelId: string;
+  location: string;
+  /** Bound by the isolated extension to the selected child and the live skill image. */
+  childSkill?: { childIndex: number; token: string };
+}
 export interface ActionPlan extends Pick<
   ObservationContext,
   "runId" | "queryId" | "pageId" | "pageGeneration" | "browserSessionEpoch" | "stopEpoch"
@@ -171,7 +179,7 @@ export interface PageSnapshot {
   visible: boolean;
   authenticated?: boolean;
   loading: boolean;
-  targetObservation?: { actionId: string; rect: Rect };
+  targetObservation?: { actionId: string; rect: Rect; childSkillTooltip?: string };
   viewport?: { width: number; height: number; scrollX: number; scrollY: number; dpr: number };
   access: "normal" | "login" | "verification" | "busy" | "unknown";
   listing?: ListingPage;
@@ -220,7 +228,7 @@ export interface PageSnapshot {
     selectedPet: number | null;
     selectedMount: number | null;
     selectedChild: number | null;
-    items: { index: number; name: string; modelId: string; location: string }[];
+    items: ItemControl[];
   };
   valuationSource?: Record<string, unknown>;
   wornEquipment?: WornEquipmentSource;

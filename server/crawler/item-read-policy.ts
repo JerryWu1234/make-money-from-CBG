@@ -8,6 +8,49 @@ import {
 } from "./compact";
 import type { DetailItem, TabSnapshot } from "./types";
 
+export function isChildSkillIcon(attrs: Record<string, string>) {
+  return (
+    attrs.data_equip_location === "child_skill_table" && attrs.data_tip_box === "RoleSkillTipsBox"
+  );
+}
+
+/** Blank attributes alone prove neither a skill nor an empty slot. */
+export function emptyChildSkillLabel(attrs: Record<string, string>, tooltip?: string) {
+  if (
+    !isChildSkillIcon(attrs) ||
+    [
+      attrs.data_skill_id,
+      attrs.data_equip_type,
+      attrs.data_equip_level,
+      attrs.data_equip_desc,
+    ].some((value) => value?.trim())
+  )
+    return;
+  const labels = [attrs.data_equip_name, attrs.alt, attrs.title, attrs["aria-label"], tooltip]
+    .map((label) => label?.trim())
+    .filter((label): label is string => !!label);
+  if (labels.length && labels.every((label) => /^(?:空技能(?:槽|格|位)|技能槽为空)$/.test(label)))
+    return labels[0];
+}
+
+export function childSkillFromTooltip(attrs: Record<string, string>, tooltip: string) {
+  const [name, ...lines] = cleanDescription(tooltip)
+    .split("\n")
+    .map((line) => line.trim());
+  const description = lines.join("\n").trim();
+  if (
+    !isChildSkillIcon(attrs) ||
+    !/^[\p{Script=Han}·]{2,16}$/u.test(name) ||
+    /^(?:技能|孩子技能|未知.*|暂无.*|空技能.*|加载中|技能槽为空)$/.test(name) ||
+    !description ||
+    (attrs.data_equip_name && attrs.data_equip_name !== name) ||
+    (attrs.alt && attrs.alt !== name) ||
+    (attrs.data_equip_desc && cleanDescription(attrs.data_equip_desc) !== description)
+  )
+    return;
+  return { name, description };
+}
+
 export function tooltipSkillLevel(text: string): string | undefined {
   const levels = [
     ...new Set(

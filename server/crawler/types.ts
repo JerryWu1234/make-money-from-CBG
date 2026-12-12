@@ -106,6 +106,11 @@ export interface TabSnapshot {
   elements: Record<string, string>[];
   tooltips: string[];
   items?: DetailItem[];
+  emptyChildSkillSlots?: {
+    index: number;
+    label: string;
+    source: "element-attributes" | "tooltip";
+  }[];
   pets?: PetSnapshot[];
   petCount?: number;
   equipmentEmptyProof?: "official-containers";

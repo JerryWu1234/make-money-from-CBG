@@ -108,6 +108,8 @@ function localDetailReadRejection(target: SemanticTarget, page: PageSnapshot, re
     ].includes(control.kind)
   )
     return false;
+  if (reason === "stale:child-skill")
+    return control.kind === "inspect-item" && !!control.childSkill;
   return [
     "occluded:target",
     "unsupported:target-size-or-horizontal-position",
@@ -1415,6 +1417,16 @@ export class ExtensionNativeRuntime implements PageObserver, UiDriver {
     )
       throw new Error("原生输入计划代次已过期");
     const target = plan.target;
+    const refreshChild =
+      target.kind === "detail-entry" &&
+      target.section === "child" &&
+      before.url.startsWith("https://xyq.cbg.163.com/web/equip/") &&
+      before.detail?.tabs[0]?.elements.some(
+        (entry) =>
+          entry.data_equip_location === "child_skill_table" &&
+          entry.data_tip_box === "RoleSkillTipsBox" &&
+          (!entry.data_equip_name?.trim() || !entry.data_equip_desc?.trim()),
+      );
     const alreadySatisfied =
       target.kind === "detail-tab"
         ? !before.url.startsWith("https://xyq.cbg.163.com/web/equip/") &&
@@ -1422,7 +1434,8 @@ export class ExtensionNativeRuntime implements PageObserver, UiDriver {
         : target.kind === "detail-subtab"
           ? before.detail?.tabs[0]?.name === `${target.parent} / ${target.name}`
           : target.kind === "detail-entry"
-            ? before.controls?.[
+            ? !refreshChild &&
+              before.controls?.[
                 target.section === "pet"
                   ? "selectedPet"
                   : target.section === "mount"
@@ -1696,6 +1709,28 @@ export class ExtensionNativeRuntime implements PageObserver, UiDriver {
                 return value.controls?.[key] === plan.target.index;
               }
               if (plan.target.kind === "inspect-item") {
+                const skill = plan.target.childSkill;
+                if (skill) {
+                  const item = value.controls?.items[plan.target.index];
+                  return (
+                    result.posted === true &&
+                    value.url === before.url &&
+                    value.context.pageGeneration === before.context.pageGeneration &&
+                    !!before.productIdentity &&
+                    value.productIdentity?.serverId === before.productIdentity.serverId &&
+                    value.productIdentity?.eid === before.productIdentity.eid &&
+                    !!before.productRevision &&
+                    value.productRevision === before.productRevision &&
+                    value.detail?.tabs[0]?.name === "召唤兽/孩子" &&
+                    before.controls?.selectedChild === skill.childIndex &&
+                    value.controls?.selectedChild === skill.childIndex &&
+                    item?.childSkill?.token === skill.token &&
+                    item.childSkill.childIndex === skill.childIndex &&
+                    value.targetObservation?.actionId === plan.actionId &&
+                    (!!value.targetObservation.childSkillTooltip ||
+                      Date.parse(value.context.observedAt) >= inputPostedAt + 1500)
+                  );
+                }
                 if (unnamedPetAccessory)
                   return (
                     result.posted === true &&

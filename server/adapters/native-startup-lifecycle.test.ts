@@ -281,7 +281,7 @@ it.skipIf(process.platform !== "darwin")(
     const geometry = spawnSync(executable, ["--self-test"], { encoding: "utf8", timeout: 5000 });
     expect(geometry.status).toBe(0);
     expect(geometry.stderr).toBe("");
-    expect(geometry.stdout).toContain("70 assertions, no input posted");
+    expect(geometry.stdout).toContain("73 assertions, no input posted");
   },
   10000,
 );

@@ -85,6 +85,60 @@ async function prepare(
   );
 }
 describe("isolated extension observation and semantic targeting", () => {
+  it("binds a blank skill to a single selected child's image and its own visible skill tip", async () => {
+    const page = await fixture(
+      `<section id="role_info_box">
+        <button class="active">召唤兽/孩子</button>
+        <div id="RoleChilds"><img width="40" height="40" data_idx="0" class="selected"><img width="40" height="40" data_idx="1"></div>
+        <div id="child_skill_table"><img width="40" height="40" data_equip_name="" data_equip_desc="" data_tip_box="RoleSkillTipsBox"></div>
+        <div id="RoleSkillTipsBox" hidden>治疗<br>恢复气血</div>
+      </section>`,
+      "",
+      "/web/equip/1/fixture",
+    );
+    try {
+      const capture = () =>
+        page.evaluate(async () => {
+          const g = window as unknown as Record<string, any>;
+          await new Promise((resolve) =>
+            g.__listeners[0]({ kind: "capture" }, { id: "test-extension" }, resolve),
+          );
+          return g.__snapshots.at(-1).payload;
+        });
+      const item = (await capture()).controls.items[2];
+      expect(item.childSkill).toMatchObject({ childIndex: 0, token: expect.any(String) });
+      const target = { kind: "inspect-item", ...item };
+      const prepared = await prepare(page, target, "child-hover");
+      expect(prepared).toMatchObject({ ok: true, proof: { rect: { width: 40, height: 40 } } });
+      const icon = page.locator("#child_skill_table img");
+      await icon.hover();
+      await page.locator("#RoleSkillTipsBox").evaluate((node) => node.removeAttribute("hidden"));
+      expect((await capture()).targetObservation).toMatchObject({
+        actionId: "child-hover",
+        childSkillTooltip: "治疗\n恢复气血",
+      });
+      expect(await prepare(page, target, "stale-tooltip")).toMatchObject({
+        ok: false,
+        error: "stale:child-skill",
+      });
+      await page.locator("#RoleSkillTipsBox").evaluate((node) => node.setAttribute("hidden", ""));
+      await page
+        .locator("#RoleChilds img")
+        .evaluateAll((nodes) => nodes.forEach((node) => node.classList.toggle("selected")));
+      expect(await prepare(page, target, "other-child")).toMatchObject({
+        ok: false,
+        error: "stale:child-skill",
+      });
+      const next = { kind: "inspect-item", ...(await capture()).controls.items[2] };
+      await icon.evaluate((node) => node.replaceWith(node.cloneNode()));
+      expect(await prepare(page, next, "other-image")).toMatchObject({
+        ok: false,
+        error: "stale:child-skill",
+      });
+    } finally {
+      await page.close();
+    }
+  });
   it("only locates an unnamed item when the current official image is in the pet accessory slot", async () => {
     const page = await fixture(
       `<section id="role_info_box">
