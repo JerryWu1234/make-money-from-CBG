@@ -149,15 +149,22 @@ it("记录页明确跳过推荐榜，默认保留推荐计算，网页不能套�
 it("列表页签开关只接受明确的false，旧请求继续读取两种分页", async () => {
   const api = await import("./api");
   for (const value of ["false", "true", "0", ""]) {
-    const req = request(`/api/analysis/status?includeRecords=${value}&includeResults=${value}`);
+    const req = request(
+      `/api/analysis/status?includeRecords=${value}&includeResults=${value}&includeRunHistory=${value}`,
+    );
     req.method = "GET";
     await api.apiMiddleware(req, response(), vi.fn());
     const options = mocks.analysisOverview.mock.lastCall![0];
     if (value === "false")
-      expect(options).toMatchObject({ includeRecords: false, includeResults: false });
+      expect(options).toMatchObject({
+        includeRecords: false,
+        includeResults: false,
+        includeRunHistory: false,
+      });
     else {
       expect(options).not.toHaveProperty("includeRecords");
       expect(options).not.toHaveProperty("includeResults");
+      expect(options).not.toHaveProperty("includeRunHistory");
     }
   }
 });

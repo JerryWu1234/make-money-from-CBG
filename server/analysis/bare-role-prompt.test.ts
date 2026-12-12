@@ -182,6 +182,10 @@ describe("裸号专用 AI 请求", () => {
       expect(pending.inputText).toBe(tasks[1].input_text);
       expect(pending.inputHash).toBe(tasks[1].input_hash);
       expect(pending.attempts[0].requestText).toBe(oldPrompt);
+      const changes = () => crawl.db.prepare("SELECT total_changes() AS n").get()!.n;
+      const before = changes();
+      store.refreshPendingCaptures(runId);
+      expect(changes()).toBe(before);
       const frozen = crawl.db
         .prepare("SELECT profile_json FROM analysis_runs WHERE id=?")
         .get(runId)!;

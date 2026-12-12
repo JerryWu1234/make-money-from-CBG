@@ -8,7 +8,7 @@ import { AnalysisRunner, MAX_PRICING_ROUNDS, type AnalysisClient } from "./runne
 import { createProfile, PROMPT_FILE } from "./profile";
 import { equipmentInventory } from "./equipment-pricing";
 import { petInventory, type PetPricingSnapshot } from "./pet-pricing";
-import { searchPetGearPricing } from "./pet-gear-search";
+import { skippedPetGearSnapshot } from "../../tests/fixtures/legacy-pet-gear";
 import {
   PET_GEAR_ACCOUNTING,
   petGearInventory,
@@ -155,7 +155,7 @@ it("续跑已保存装备核验时，按宝宝跳过状态更新装备，再进�
     skipReason: "前5条无有效样本",
   }));
   c.pets.gearPricing = c.gear;
-  c.searchPetGear.mockImplementation(searchPetGearPricing);
+  c.searchPetGear.mockResolvedValue(skippedPetGearSnapshot(c.record, "前5条无有效样本"));
   try {
     const id = c.store.createRun("codex", "test", true, c.profile);
     const owner = "saved-parent-skip";

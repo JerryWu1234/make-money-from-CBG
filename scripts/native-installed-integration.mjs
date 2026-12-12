@@ -121,7 +121,6 @@ try {
     "service-worker.js",
     "market-config.js",
     "market-rules.js",
-    "pet-product-observation.js",
   ]) {
     const original = await readFile(path.join(repository, "extension/cbg-access", name));
     assert((await readFile(path.join(extension, name))).equals(original));

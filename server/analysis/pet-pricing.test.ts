@@ -224,6 +224,33 @@ function recordWithPets(pets = [makePet()]): SavedRoleRecord {
   });
   return record;
 }
+
+it("随身装备按宝宝区分，同一位置属性变化更新哈希，不推断缺失等级", () => {
+  const first = makePet();
+  const second = { ...makePet(), index: first.index + 1 };
+  first.equipment = [
+    { index: 0, kind: "equipment", name: "装备甲", description: "等级 115\n气血 +80" },
+  ];
+  second.equipment = [
+    { index: 0, kind: "equipment", name: "装备环", description: "等级：65\n速度 +25" },
+    { index: 1, kind: "equipment", name: "饰品", description: "外观", location: "RolePetShipin" },
+  ];
+  const record = recordWithPets([first, second]);
+  const before = petGearInventory(record);
+  expect(before.items).toMatchObject([
+    { name: "装备甲", level: 115 },
+    { name: "装备环", level: 65 },
+    { name: "饰品", level: null, accessory: true },
+  ]);
+  expect(before.items[0].petKey).not.toBe(before.items[1].petKey);
+  first.equipment[0].description = "等级 115\n气血 +180";
+  const after = petGearInventory(record);
+  expect(after.items[0].key).toBe(before.items[0].key);
+  expect(after.inputHash).not.toBe(before.inputHash);
+  record.detail!.petCapture!.complete = false;
+  expect(petGearInventory(record).captureComplete).toBe(false);
+});
+
 const fieldText = (pet = makePet()) =>
   pet.fields
     .filter((field) => !["气血", "寿命", "名称"].includes(field.name))

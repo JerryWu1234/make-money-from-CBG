@@ -21,7 +21,7 @@ async function read(id, job) {
     // The store coalesces equal requests while each reader retains cancellation.
     const result = job.options?.unsentFor
       ? await store.emailRanking(job.options, job.controller.signal)
-      : await store.overviewAsync(job.options, job.controller.signal);
+      : await store.overviewListsAsync(job.options, job.controller.signal);
     parentPort.postMessage({ id, result });
   } catch (error) {
     parentPort.postMessage({

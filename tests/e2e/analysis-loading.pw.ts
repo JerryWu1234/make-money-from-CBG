@@ -37,6 +37,7 @@ test("浅色工作台按页签加载、合并搜索请求并保留分页和完�
   });
   crawl.db.prepare("UPDATE analysis_runs SET status='completed' WHERE id=?").run(runId);
   const calls: Array<{
+    includeRunHistory: boolean;
     includeRecords: boolean;
     includeResults: boolean;
     includeRanking: boolean;
@@ -75,6 +76,7 @@ test("浅色工作台按页签加载、合并搜索请求并保留分页和完�
           return route.fulfill({ json: store.progress({ provider: "codex", scope: "complete" }) });
         case "/api/analysis/status": {
           const flags = {
+            includeRunHistory: url.searchParams.get("includeRunHistory") !== "false",
             includeRecords: url.searchParams.get("includeRecords") === "true",
             includeResults: url.searchParams.get("includeResults") === "true",
             includeRanking: url.searchParams.get("includeRanking") === "true",
@@ -133,6 +135,7 @@ test("浅色工作台按页签加载、合并搜索请求并保留分页和完�
     const history = page.getByRole("tabpanel", { name: "分析记录", exact: true });
     await expect(history.getByRole("article")).toHaveCount(20);
     expect(calls.at(-1)).toMatchObject({
+      includeRunHistory: false,
       includeRecords: false,
       includeResults: true,
       includeRanking: false,
@@ -181,6 +184,7 @@ test("浅色工作台按页签加载、合并搜索请求并保留分页和完�
     const all = page.getByRole("tabpanel", { name: "全部商品", exact: true });
     await expect(all.locator("tbody tr")).toHaveCount(20);
     expect(calls.at(-1)).toMatchObject({
+      includeRunHistory: false,
       includeRecords: true,
       includeResults: false,
       includeRanking: false,
@@ -220,6 +224,7 @@ test("浅色工作台按页签加载、合并搜索请求并保留分页和完�
     await page.getByRole("tab", { name: /^推荐榜/ }).click();
     await expect(page.getByText("暂无可排序的结果", { exact: true })).toBeVisible();
     expect(calls.at(-1)).toMatchObject({
+      includeRunHistory: false,
       includeRecords: false,
       includeResults: false,
       includeRanking: true,

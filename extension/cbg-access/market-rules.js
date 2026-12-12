@@ -654,94 +654,6 @@
       })),
     };
   }
-  function product(globals) {
-    const excluded =
-      '#search_result, #bottomRecommands, #recommd_list, #recommend, .recommend, .recommd, .recommandWrp, .goodsRemmds, [id$="TipsBox"], [role="tooltip"], .equip_tips';
-    const find = (selector) =>
-      [...document.querySelectorAll(selector)].filter(
-        (node) => visible(node) && !node.closest(excluded),
-      );
-    const panels = find("#equip_desc_panel"),
-      infos = find("#info_panel");
-    const raw = globals.equip_info || globals.EquipInfo;
-    if (!raw || panels.length !== 1 || infos.length !== 1) return undefined;
-    const panel = panels[0],
-      info = infos[0];
-    let root = panel.parentElement;
-    while (root && root !== document.body && !root.contains(info)) root = root.parentElement;
-    if (
-      !root ||
-      root === document.body ||
-      root === document.documentElement ||
-      root.closest(excluded) ||
-      !text(panel) ||
-      /加载中|正在加载/.test(text(panel))
-    )
-      return undefined;
-    const name =
-      text(info)
-        .match(/(?:^|\s)ID\s*[：:]\s*(.+?)(?=\s+等级\s*[：:]|\r?\n|$)/i)?.[1]
-        ?.trim() ||
-      (typeof raw.equip_name === "string" && text(info).includes(raw.equip_name)
-        ? raw.equip_name
-        : "");
-    let typeDescription = "";
-    try {
-      const metadata = JSON.parse(globals.modelMetadata?.[String(raw.equip_type)] || "null");
-      if (metadata?.records?.some((record) => record.name && record.name !== raw.equip_name))
-        return undefined;
-      typeDescription =
-        metadata?.records?.find((record) => typeof record.desc === "string")?.desc || "";
-    } catch {
-      return undefined;
-    }
-    const prices = [...info.querySelectorAll("[data_price], [data-price], .price")]
-      .filter(
-        (node) =>
-          visible(node) && !node.closest(excluded) && !node.closest("#equip_price_addon_info"),
-      )
-      .map(
-        (node) => node.getAttribute("data_price") || node.getAttribute("data-price") || text(node),
-      );
-    if (!prices.length) return undefined;
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT),
-      body = [];
-    while (walker.nextNode()) {
-      const node = walker.currentNode;
-      if (
-        node.parentElement &&
-        visible(node.parentElement) &&
-        !node.parentElement.closest(
-          excluded + ", #equip_price_addon_info, script, style, nav, header, footer",
-        )
-      )
-        body.push(node.textContent || "");
-    }
-    const observation = {
-      name,
-      tooltip: "",
-      description: text(panel),
-      typeDescription,
-      prices,
-      rawPrice:
-        typeof raw.price === "number" ||
-        (typeof raw.price === "string" && /^\d+(?:\.\d+)?$/.test(raw.price.trim()))
-          ? Number(raw.price)
-          : null,
-      body: body.join("\n"),
-      selling: raw.is_selling,
-      productName: raw.equip_name,
-      productId: raw.eid,
-      serverId: raw.serverid ?? raw.server_id,
-      modelId: raw.equip_type,
-      kindId: raw.kindid,
-    };
-    return {
-      kind: /召唤兽|宝宝/.test(typeDescription) ? "pet-gear" : "equipment",
-      observation,
-      directPanel: true,
-    };
-  }
   globalThis.__CBGMarketRules = {
     paths,
     fieldIds,
@@ -750,6 +662,5 @@
     select,
     sliderProof,
     snapshot,
-    product,
   };
 })();

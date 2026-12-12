@@ -40,7 +40,16 @@ it("独立线程读取真实SQLite，主线程仍可更新和读取进度，工�
     .prepare("UPDATE analysis_tasks SET status='failed' WHERE listing_key='worker-0'")
     .run();
   expect(x.store.progress({ runId: x.runId }).run).toMatchObject({ completed: 23, failed: 1 });
-  expect((await pending).run).toMatchObject({ completed: 23, failed: 1 });
+  const lists = await pending;
+  expect(lists).not.toHaveProperty("run");
+  expect(lists.results.total).toBe(23);
+  expect(lists.runs[0]).toMatchObject({ completed: 23, failed: 1 });
+  const light = await overviewOffThread(x.filename, {
+    runId: x.runId,
+    summary: true,
+    includeRunHistory: false,
+  });
+  expect(light).toEqual({ ...lists, runs: [], history: [] });
   expect(Number(x.crawl.db.prepare("PRAGMA data_version").get()!.data_version)).toBe(before);
 }, 20_000);
 

@@ -4,6 +4,7 @@ import { analysisRecord } from "../../tests/fixtures/analysis";
 import { CrawlStore } from "../crawler/store";
 import { AnalysisStore } from "./store";
 import * as recommendations from "./recommendation";
+import * as assets from "./asset-counts";
 import { createProfile, DEFAULT_SETTINGS } from "./profile";
 
 afterEach(() => vi.restoreAllMocks());
@@ -46,6 +47,68 @@ function fixture(count = 48) {
     .run(JSON.stringify({ valuation: { bare_role_value: 100, decision: "PASS" } }));
   return { crawl, store, runId };
 }
+
+it("页面轮询略过批次和调用历史，只聚合一次最新进度，保留三个页签的数据", async () => {
+  const { crawl, store, runId } = fixture(2);
+  try {
+    const options = { provider: "codex", scope: "complete", summary: true } as const;
+    crawl.db
+      .prepare(
+        "INSERT INTO analysis_attempts(id,task_id,state,created_at) SELECT 'first',id,'completed','now' FROM analysis_tasks LIMIT 1",
+      )
+      .run();
+    const run = vi.spyOn(store, "run");
+    const queries = vi.spyOn(crawl.db, "prepare");
+    for (const tab of ["all", "history", "ranking"]) {
+      const request = {
+        ...options,
+        includeRanking: tab === "ranking",
+        includeRecords: tab === "all",
+        includeResults: tab === "history",
+      };
+      const full = await store.overviewAsync(request);
+      expect(full.runs[0].id).toBe(runId);
+      expect(full.history[0].id).toBe("first");
+      run.mockClear();
+      queries.mockClear();
+      const light = await store.overviewAsync({ ...request, includeRunHistory: false });
+      expect(light).toEqual({ ...full, runs: [], history: [] });
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(queries.mock.calls.map(([sql]) => sql).join("\n")).not.toMatch(
+        /ORDER BY created_at DESC LIMIT 30|SELECT a\.id FROM analysis_attempts/,
+      );
+    }
+    const selected = await store.overviewAsync({ ...options, runId, includeRunHistory: false });
+    expect(selected.run?.id).toBe(runId);
+    expect(selected.results.total).toBe(2);
+  } finally {
+    crawl.close();
+  }
+});
+
+it("邮件不构造展示摘要，页面缓存空摘要直至商品变化", async () => {
+  const { crawl, store } = fixture(1);
+  const summary = vi.spyOn(assets, "capturedAssetSummary").mockReturnValue(null);
+  try {
+    const update = crawl.db.prepare("UPDATE analysis_tasks SET result_json=?");
+    const valuation = { bare_role_value: 1000, decision: "PASS" };
+    update.run(JSON.stringify({ valuation }));
+    const mail = await store.emailRanking({ unsentFor: "fixture" });
+    expect(mail.ranking.map((item) => item.key)).toEqual(["poll-000"]);
+    expect(mail.ranking[0]).not.toHaveProperty("assetSummary");
+    expect(summary).not.toHaveBeenCalled();
+    for (const viewed of [true, false]) {
+      const page = store.overview({ summary: true, showViewed: viewed });
+      expect(page.ranking[0].assetSummary).toBeNull();
+    }
+    expect(summary).toHaveBeenCalledTimes(1);
+    update.run(JSON.stringify({ valuation, score: 1 }));
+    expect(store.overview({ summary: true }).ranking).toHaveLength(1);
+    expect(summary).toHaveBeenCalledTimes(2);
+  } finally {
+    crawl.close();
+  }
+});
 
 it("推荐不足十条时，反复轮询不重算未变化商品；只更新变更商品且不漏后面的推荐", () => {
   const { crawl, store, runId } = fixture();

@@ -1,6 +1,5 @@
 import { expect, it, vi } from "vite-plus/test";
 import { valuationRecord } from "../../tests/fixtures/analysis";
-import { equipmentQuery } from "./browser-equipment-source";
 import {
   equipmentCoreInitial,
   equipmentInventory,
@@ -230,7 +229,7 @@ it.each([
   ["项链", "灵力190\n宝石：舍利子\n锻炼等级5", "init_wakan", "初灵", 160],
   ["腰带", "气血500\n宝石：光芒石\n锻炼等级5", "init_hp", "初血", 300],
   ["鞋子", "敏捷40\n速度40\n宝石：黑宝石\n锻炼等级5", "init_dex", "初敏", 40],
-] as const)("%s识别扣宝石后的%s初始值并以0宽搜", (category, stats, control, label, initial) => {
+] as const)("%s识别扣宝石后的%s初始值", (category, stats, control, label, initial) => {
   const target = {
     ...equipmentInventory(record()).items[0],
     category,
@@ -238,13 +237,6 @@ it.each([
     description: "等级100\n" + stats,
   };
   expect(equipmentCoreInitial(target)).toMatchObject({ control, label, value: initial });
-  const query = equipmentQuery(
-    target,
-    { kinds: [[6, category]], effects: [], skills: [], gems: [] },
-    "1",
-  );
-  expect(query.args[control]).toBe(0);
-  expect(query.args).not.toHaveProperty("gem_level");
 });
 
 it.each([591, 592, 593, 594, 595])("初伤目标592只接受相等或更低值：样品%s", (initial) => {
@@ -302,38 +294,23 @@ it.each([
   ["伤害388\n命中451", 388, 500.75],
   ["伤害428\n命中451\n宝石：太阳石\n锻炼等级5", 388, 500.75],
   ["伤害388\n命中576\n宝石：红玛瑙\n锻炼等级5", 388, 500.75],
-])("武器先扣宝石，再按4点命中折1伤害；整数查询不改原值：%s", (stats, raw, combined) => {
+])("武器先扣宝石，再按4点命中折1伤害：%s", (stats, raw, combined) => {
   const target = { ...equipmentInventory(record()).items[0], description: "等级100\n" + stats };
   expect(equipmentWeaponTotalDamage(parseEquipmentAttributes(target.description))).toBe(combined);
   expect(equipmentCoreInitial(target)).toMatchObject({ value: raw, combinedValue: combined });
-  const { args } = equipmentQuery(
-    target,
-    { kinds: [[6, "剑"]], effects: [], skills: [], gems: [] },
-    "1",
-  );
-  expect(args).toMatchObject({ init_damage_raw: 0 });
-  expect(args).not.toHaveProperty("all_damage");
-  expect(args).not.toHaveProperty("damage");
-  expect(args).not.toHaveProperty("init_damage");
 });
 
 it("命中未知时不按零计算或编造总伤", () => {
   expect(equipmentWeaponTotalDamage(parseEquipmentAttributes("等级100\n伤害388"))).toBeNull();
 });
 
-it("武器查询填写扣宝石后的初伤宽搜条件，不填写总伤下限", () => {
+it("武器扣除太阳石后保留初伤和折算命中", () => {
   const item = {
     ...equipmentInventory(record()).items[0],
     description: "等级100\n伤害503\n命中385\n锻炼等级10\n镶嵌宝石 太阳石",
   };
   expect(equipmentCoreInitial(item)).toMatchObject({ value: 423, combinedValue: 519.25 });
   expect(equipmentWeaponTotalDamage(parseEquipmentAttributes(item.description))).toBe(519.25);
-  expect(
-    equipmentQuery(item, { kinds: [[6, "剑"]], effects: [], skills: [], gems: [] }, "1").args,
-  ).toMatchObject({ init_damage_raw: 0 });
-  expect(
-    equipmentQuery(item, { kinds: [[6, "剑"]], effects: [], skills: [], gems: [] }, "1").args,
-  ).not.toHaveProperty("all_damage");
 });
 
 it.each([450, 451, 459, 460])("武器参考命中不高于目标：命中%s", (hit) => {

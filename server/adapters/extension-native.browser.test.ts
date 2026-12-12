@@ -2,8 +2,6 @@ import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { chromium, type Browser, type Page } from "playwright-core";
 import { itemFromAttributes } from "../crawler/compact";
 import { MAIN_TABS } from "../crawler/detail-tabs";
-import { nativePlans } from "./native-market-source";
-import type { EquipmentPricingItem } from "../analysis/equipment-pricing";
 import type { PageSnapshot } from "./contracts";
 import { readFileSync } from "node:fs";
 let browser: Browser;
@@ -45,7 +43,6 @@ async function fixture(
   });
   await page.addScriptTag({ content: script("market-config.js") });
   await page.addScriptTag({ content: script("market-rules.js") });
-  await page.addScriptTag({ content: script("pet-product-observation.js") });
   await page.addScriptTag({ content: script("isolated.js") });
   if (bind)
     await page.evaluate(async () => {
@@ -272,7 +269,7 @@ describe("isolated extension observation and semantic targeting", () => {
       await page.close();
     }
   });
-  it("extracts actual public suit/name/jewelry directories through MAIN and builds native plans", async () => {
+  it("extracts actual public suit/name/jewelry directories through MAIN", async () => {
     const page = await fixture(
       '<select id="sel_short_cut"><option value="0">不限</option><option value="1">附加状态巨力金刚</option></select><select id="sel_suit_effect"><option value="2">钟灵石套装</option></select><select id="sel_basic_attr_type"><option value="defense">戒指·防御</option></select><select id="sel_add_attr1"><option value="3">速度</option></select>',
     );
@@ -310,23 +307,6 @@ describe("isolated extension observation and semantic targeting", () => {
       });
       expect(market.config?.jewelryPrimaryAttrs).toEqual([["defense", "戒指·防御"]]);
       expect(market.config?.jewelryAddedAttrs).toEqual([["3", "速度"]]);
-      const item: EquipmentPricingItem = {
-        key: "synthetic-belt",
-        name: "百窜云",
-        category: "人物装备 · 腰带",
-        level: 70,
-        description: "等级70\n防御30 气血300\n耐久度300\n套装效果：附加状态巨力金刚",
-        status: "no_match",
-        query: "",
-        referencePrice: null,
-        candidates: [],
-        issues: [],
-      };
-      const plans = await nativePlans("equipment", item, "299", market);
-      expect(plans).toHaveLength(1);
-      expect(plans[0].args.kindid).toBe("20");
-      expect(plans[0].args.suit_effect).toBeDefined();
-      expect(plans[0].actions.some((target) => target.kind === "market-reset-server")).toBe(true);
       expect(market.form?.controls.some((control) => control.id === "sel_short_cut")).toBe(true);
     } finally {
       await page.close();

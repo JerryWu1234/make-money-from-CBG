@@ -84,6 +84,12 @@ beforeEach(() => {
   initial = undefined;
 });
 
+it("分析页读取采集活动不打开商品库或查询面板数据", async () => {
+  const controller = await import("./controller");
+  expect(controller.crawlActivityStatus()).toMatchObject({ running: false, phase: "idle" });
+  expect(mocks.createStore).not.toHaveBeenCalled();
+});
+
 it.each(["manual", "scheduled"] as const)("%s 启动将已保存的刷新配置传给采集器", async (origin) => {
   mocks.crawl.mockResolvedValue(undefined);
   const controller = await import("./controller");

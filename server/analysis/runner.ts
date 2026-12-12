@@ -372,7 +372,7 @@ export class AnalysisRunner {
             this.store.setRun(id, "paused", providerPause.message, owner);
           return;
         }
-        if (this.store.run(id)?.marketExpired) {
+        if (this.store.runMarketExpired(id)) {
           this.store.setRun(id, "paused", EXPIRED_MARKET_NOTICE, owner);
           return;
         }

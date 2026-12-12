@@ -247,6 +247,7 @@ export function AnalysisPreview() {
           includeRanking: String(tab === "ranking"),
           includeRecords: String(tab === "all"),
           includeResults: String(tab === "history"),
+          includeRunHistory: "false",
           scope: "complete",
         });
         const next = await request<AnalysisOverview>(

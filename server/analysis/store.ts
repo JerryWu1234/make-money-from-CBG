@@ -49,6 +49,7 @@ import type {
   ProductAnalysis,
 } from "./types";
 
+type OverviewLists = Omit<AnalysisOverview, keyof AnalysisProgress>;
 type Row = Record<string, SQLOutputValue>;
 export type AnalysisTask = {
   id: string;
@@ -250,7 +251,7 @@ export class AnalysisStore {
   private overviewRequests = new Map<
     string,
     {
-      promise: Promise<AnalysisOverview>;
+      promise: Promise<OverviewLists>;
       controller: AbortController;
       readers: number;
     }
@@ -464,6 +465,30 @@ export class AnalysisStore {
       failedDetail,
     };
   }
+  private marketExpired(id: string, profile: AnalysisProfile, finite: boolean) {
+    if (!finite || !profile.marketSources?.length) return automaticMarketExpired(profile);
+    const servers = new Set(
+      this.db
+        .prepare(
+          "SELECT DISTINCT json_extract(source_listing_json,'$.serverId') server_id FROM analysis_tasks WHERE run_id=?",
+        )
+        .all(id)
+        .map((task) => String(task.server_id)),
+    );
+    return automaticMarketExpired({
+      ...profile,
+      marketSources: profile.marketSources.filter((source) => servers.has(source.serverId)),
+    });
+  }
+  runMarketExpired(id: string) {
+    const row = this.db
+      .prepare("SELECT profile_json,follow_capture FROM analysis_runs WHERE id=?")
+      .get(id);
+    return (
+      !!row?.profile_json &&
+      this.marketExpired(id, JSON.parse(String(row.profile_json)), row.follow_capture === "0")
+    );
+  }
   run(id: string, includeAssets = true): AnalysisRun | null {
     const row = this.db
       .prepare(`SELECT r.*,count(CASE WHEN t.status!='skipped' THEN t.id END) total,
@@ -496,17 +521,6 @@ export class AnalysisStore {
     const profile = row?.profile_json
       ? (JSON.parse(String(row.profile_json)) as AnalysisProfile)
       : undefined;
-    const finiteServers =
-      profile && row?.follow_capture === "0"
-        ? new Set(
-            this.db
-              .prepare(
-                "SELECT DISTINCT json_extract(source_listing_json,'$.serverId') server_id FROM analysis_tasks WHERE run_id=?",
-              )
-              .all(id)
-              .map((task) => String(task.server_id)),
-          )
-        : null;
     const pauseNotice =
       row?.status === "paused" && storedError?.startsWith("已暂停") ? storedError : null;
     return row
@@ -563,16 +577,7 @@ export class AnalysisStore {
                 ),
                 profileHash: profile.hash,
                 configurationHash: profile.configurationHash,
-                marketExpired: automaticMarketExpired(
-                  finiteServers
-                    ? {
-                        ...profile,
-                        marketSources: profile.marketSources?.filter((source) =>
-                          finiteServers.has(source.serverId),
-                        ),
-                      }
-                    : profile,
-                ),
+                marketExpired: this.marketExpired(id, profile, row.follow_capture === "0"),
                 calculationVersion: profile.calculationVersion,
               }
             : {}),
@@ -608,13 +613,17 @@ export class AnalysisStore {
         }
       : undefined;
   }
-  activeRun() {
+  private activeRunId() {
     const row = this.db
       .prepare(
         "SELECT id FROM analysis_runs WHERE status='running' ORDER BY created_at DESC LIMIT 1",
       )
       .get();
-    return row ? this.run(String(row.id)) : null;
+    return row ? String(row.id) : undefined;
+  }
+  activeRun(includeAssets = true) {
+    const id = this.activeRunId();
+    return id ? this.run(id, includeAssets) : null;
   }
   progress(
     options: {
@@ -622,13 +631,9 @@ export class AnalysisStore {
       runId?: string;
       scope?: import("../crawler/types").SavedListingScope;
     } = {},
+    includeAssets = false,
   ): AnalysisProgress {
-    const active = this.db
-      .prepare(
-        "SELECT id FROM analysis_runs WHERE status='running' ORDER BY created_at DESC LIMIT 1",
-      )
-      .get();
-    const activeRun = active ? this.run(String(active.id), false) : null;
+    const activeRun = this.activeRun(includeAssets);
     const selected =
       options.runId ||
       activeRun?.id ||
@@ -643,7 +648,7 @@ export class AnalysisStore {
         selected === activeRun?.id
           ? activeRun
           : selected
-            ? this.run(String(selected), false)
+            ? this.run(String(selected), includeAssets)
             : null,
       activeRun,
     };
@@ -686,40 +691,37 @@ export class AnalysisStore {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       for (const row of rows) {
-        const current: SavedRoleRecord = {
+        const record: SavedRoleRecord = {
           listing: JSON.parse(String(row.listing_json)),
           detail: JSON.parse(String(row.detail_json)),
           status: "complete",
           error: null,
         };
-        if (
-          (profile || isCurrentRoleCapture(current.detail)) &&
-          captureIssues(current.detail!, false, true, current.listing).length
-        )
-          throw new Error("采集完整性或身份未核验，不能更新分析输入");
-        if (
+        const unchanged =
           row.source_listing_json === row.listing_json &&
-          row.source_detail_json === row.detail_json
-        ) {
+          row.source_detail_json === row.detail_json;
+        const verifyIdentity = profile || isCurrentRoleCapture(record.detail);
+        if (
+          (verifyIdentity || !unchanged) &&
+          captureIssues(record.detail!, false, true, record.listing).length
+        )
+          throw new Error(
+            verifyIdentity
+              ? "采集完整性或身份未核验，不能更新分析输入"
+              : "采集完整性未核验，不能更新分析输入",
+          );
+        if (unchanged) {
           // Old queues froze a full-product request even with asset analysis disabled.
           // Refresh only pending requests; retain full inputs and all previous attempts.
           if (profile && !profile.equipmentSearch && !profile.petSearch) {
-            const record: SavedRoleRecord = {
-              listing: JSON.parse(String(row.source_listing_json)),
-              detail: JSON.parse(String(row.source_detail_json)),
-              status: "complete",
-              error: null,
-            };
             const prompt = valuationPrompt(buildProductDocument(record), record, profile);
             this.db
-              .prepare("UPDATE analysis_tasks SET prompt_text=?,prompt_hash=? WHERE id=?")
-              .run(prompt, textHash(prompt), row.id);
+              .prepare(`UPDATE analysis_tasks SET prompt_text=$prompt,prompt_hash=$hash
+                WHERE id=$id AND (prompt_hash IS NOT $hash OR prompt_text IS NOT $prompt)`)
+              .run({ $prompt: prompt, $hash: textHash(prompt), $id: row.id });
           }
           continue;
         }
-        const record = current;
-        if (captureIssues(record.detail!, false, true, record.listing).length)
-          throw new Error("采集完整性未核验，不能更新分析输入");
         const document = buildProductDocument(record);
         const prompt = profile
           ? valuationPrompt(document, record, profile)
@@ -781,9 +783,9 @@ export class AnalysisStore {
     record: SavedRoleRecord,
     document: ProductDocument,
     prompt: string,
+    dataHash: string,
     profile?: AnalysisProfile,
   ) {
-    const dataHash = analysisDataHash(record);
     const previous = this.db
       .prepare(`SELECT t.*,r.profile_json FROM analysis_tasks t
       JOIN analysis_runs r ON t.run_id=r.id
@@ -973,7 +975,7 @@ export class AnalysisStore {
     runId: string,
     ordinal: number,
     row: Row,
-    record: SavedRoleRecord,
+    dataHash: string,
     document: ProductDocument,
     prompt: string,
     previous?: Row,
@@ -1015,7 +1017,7 @@ export class AnalysisStore {
         previous?.equipment_pricing_json ?? null,
         previous?.pet_pricing_json ?? null,
         row.capture_lane === "new" ? "new" : "old",
-        analysisDataHash(record),
+        dataHash,
         force ? "1" : "0",
       );
     if (inserted.changes !== 1) throw new Error("分析任务状态已变化");
@@ -1158,16 +1160,27 @@ export class AnalysisStore {
         const prompt = profile
           ? valuationPrompt(document, record, profile)
           : analysisPrompt(document);
+        const dataHash = analysisDataHash(record);
         const previous = force
           ? undefined
-          : this.reusableResult(provider, model, record, document, prompt, profile);
+          : this.reusableResult(provider, model, record, document, prompt, dataHash, profile);
         if (previous && !sample && !previous.recalculated && !previous.condition_review_pending) {
           this.rememberCapture(id, row, previous, validationKey);
           return;
         }
         inserted++;
         if (
-          this.insertTask(id, index, row, record, document, prompt, previous, validationKey, force)
+          this.insertTask(
+            id,
+            index,
+            row,
+            dataHash,
+            document,
+            prompt,
+            previous,
+            validationKey,
+            force,
+          )
         )
           completed.push(record.listing.key);
       });
@@ -1282,19 +1295,23 @@ export class AnalysisStore {
         const prompt = profile
           ? valuationPrompt(document, record, profile)
           : analysisPrompt(document);
+        const dataHash = analysisDataHash(record);
         const previous = this.reusableResult(
           String(run.provider) as AiProvider,
           String(run.model),
           record,
           document,
           prompt,
+          dataHash,
           profile,
         );
         if (previous && !previous.recalculated && !previous.condition_review_pending) {
           this.rememberCapture(id, row, previous, validationKey);
           continue;
         }
-        if (this.insertTask(id, ordinal++, row, record, document, prompt, previous, validationKey))
+        if (
+          this.insertTask(id, ordinal++, row, dataHash, document, prompt, previous, validationKey)
+        )
           completed.push(record.listing.key);
         added++;
       }
@@ -1349,12 +1366,14 @@ export class AnalysisStore {
         this.db.exec("COMMIT");
         return false;
       }
+      const dataHash = analysisDataHash(task.record);
       const previous = this.reusableResult(
         String(row.provider) as AiProvider,
         String(row.model),
         task.record,
         task.document,
         task.prompt,
+        dataHash,
         task.profile ?? undefined,
       );
       if (!previous) {
@@ -1370,7 +1389,7 @@ export class AnalysisStore {
         task.runId,
         Number(row.ordinal),
         row,
-        task.record,
+        dataHash,
         task.document,
         task.prompt,
         previous,
@@ -1811,12 +1830,7 @@ export class AnalysisStore {
       error: nullable(row.error),
       reusedFrom: nullable(row.source_task_id),
       profile: savedProfile,
-      profileChanged:
-        !!currentProfile &&
-        !isDeepStrictEqual(
-          profileScope(savedProfile, listing.serverId, listing.key),
-          profileScope(currentProfile, listing.serverId, listing.key),
-        ),
+      profileChanged: pricingChanged,
       equipmentPricing: row.equipment_pricing_json
         ? JSON.parse(String(row.equipment_pricing_json))
         : null,
@@ -1888,13 +1902,7 @@ export class AnalysisStore {
             ),
           })
         : false,
-      profileChanged:
-        !!row.task_id &&
-        !!currentProfile &&
-        !isDeepStrictEqual(
-          profileScope(savedProfile, listing.serverId, listing.key),
-          profileScope(currentProfile, listing.serverId, listing.key),
-        ),
+      profileChanged: pricingChanged,
       valuation: row.state === "completed" ? overviewResult(result, summary)?.valuation : undefined,
     };
   }
@@ -1918,12 +1926,19 @@ export class AnalysisStore {
     const steps = this.overviewSteps(options);
     let step = steps.next();
     while (!step.done) step = steps.next();
-    return step.value;
+    return { ...step.value, ...this.progress(options, true) };
   }
   async overviewAsync(
     options: Parameters<AnalysisStore["overviewSteps"]>[0] = {},
     signal?: AbortSignal,
   ): Promise<AnalysisOverview> {
+    const lists = await this.overviewListsAsync(options, signal);
+    return { ...lists, ...this.progress(options) };
+  }
+  async overviewListsAsync(
+    options: Parameters<AnalysisStore["overviewSteps"]>[0] = {},
+    signal?: AbortSignal,
+  ): Promise<OverviewLists> {
     signal?.throwIfAborted();
     const key = JSON.stringify(options);
     let request = this.overviewRequests.get(key);
@@ -2195,13 +2210,16 @@ export class AnalysisStore {
         const item = this.item(row, options.currentProfile, options.summary);
         item.recommendationViewed = !!row.viewed_at;
         item.recommendation = structuredClone(cached.recommendation);
-        cached.assetSummary ??= capturedAssetSummary({
-          listing: JSON.parse(String(row.listing_json)),
-          detail: JSON.parse(String(row.detail_json)),
-          status: "complete",
-          error: null,
-        });
-        item.assetSummary = structuredClone(cached.assetSummary);
+        if (!mail) {
+          if (cached.assetSummary === undefined)
+            cached.assetSummary = capturedAssetSummary({
+              listing: JSON.parse(String(row.listing_json)),
+              detail: JSON.parse(String(row.detail_json)),
+              status: "complete",
+              error: null,
+            });
+          item.assetSummary = structuredClone(cached.assetSummary);
+        }
         currentRanking.push(item);
       }
     }
@@ -2227,20 +2245,12 @@ export class AnalysisStore {
       includeRanking?: boolean;
       includeRecords?: boolean;
       includeResults?: boolean;
+      includeRunHistory?: boolean;
       scope?: import("../crawler/types").SavedListingScope;
     } = {},
-  ): Generator<void, AnalysisOverview, void> {
+  ): Generator<void, OverviewLists, void> {
     yield;
-    const ids = this.db
-      .prepare(
-        `SELECT id FROM analysis_runs ${options.provider ? "WHERE provider=?" : ""} ORDER BY created_at DESC LIMIT 30`,
-      )
-      .all(...(options.provider ? [options.provider] : []));
-    const runs = ids.map((row) => this.run(String(row.id), false)!);
-    yield;
-    const activeRun = this.activeRun();
-    const run = options.runId ? this.run(options.runId) : activeRun || runs[0] || null;
-    const sourceValues = options.runId ? [run?.id || ""] : [];
+    const sourceValues = options.runId ? [options.runId] : [];
     const { taskSelection, productColumns, resultColumn } = productSelection(options);
     const scopeCondition =
       options.scope === "complete"
@@ -2296,26 +2306,6 @@ export class AnalysisStore {
     }
     yield;
     const ranking = yield* this.rankingSteps(options, sourceValues, taskSelection, productColumns);
-    const historyKeys = this.db
-      .prepare(
-        `SELECT a.id FROM analysis_attempts a JOIN analysis_tasks t ON a.task_id=t.id WHERE t.run_id=? ORDER BY a.created_at DESC,a.id ASC LIMIT 30`,
-      )
-      .all(run?.id || "")
-      .map((row) => row.id);
-    const history = this.db
-      .prepare(
-        `SELECT a.id,a.state,a.created_at,a.finished_at,a.error,t.id task_id,json_extract(t.source_listing_json,'$.name') name FROM analysis_attempts a JOIN analysis_tasks t ON a.task_id=t.id WHERE a.id IN (${historyKeys.map(() => "?").join(",") || "NULL"}) ORDER BY a.created_at DESC,a.id ASC`,
-      )
-      .all(...historyKeys)
-      .map((row) => ({
-        id: String(row.id),
-        taskId: String(row.task_id),
-        name: String(row.name),
-        state: String(row.state),
-        createdAt: String(row.created_at),
-        finishedAt: nullable(row.finished_at),
-        error: nullable(row.error),
-      }));
     const resultsSource = `FROM listings l JOIN analysis_tasks t ON t.id=(
       SELECT completed.id FROM analysis_tasks completed JOIN analysis_runs r ON r.id=completed.run_id
       WHERE completed.listing_key=l.key AND completed.status='completed' AND completed.result_json IS NOT NULL
@@ -2380,14 +2370,11 @@ export class AnalysisStore {
     }
     return {
       ...(options.includeRanking === false ? { rankingDeferred: true } : {}),
-      ...this.collectionCounts(options.scope),
-      // A yielding records/ranking request must not publish the old progress snapshot.
-      run: run ? this.run(run.id) : null,
-      activeRun: this.activeRun(),
-      runs,
+      ...(options.includeRunHistory === false
+        ? { runs: [], history: [] }
+        : this.runHistory(options.provider, options.runId)),
       ...ranking,
       records: { page, totalPages, total, items: records },
-      history,
       results: {
         page: resultPage,
         totalPages: resultTotalPages,
@@ -2395,5 +2382,36 @@ export class AnalysisStore {
         items: results,
       },
     };
+  }
+  private runHistory(provider?: AiProvider, runId?: string) {
+    const ids = this.db
+      .prepare(
+        `SELECT id FROM analysis_runs ${provider ? "WHERE provider=?" : ""} ORDER BY created_at DESC LIMIT 30`,
+      )
+      .all(...(provider ? [provider] : []));
+    const runs = ids.map((row) => this.run(String(row.id), false)!);
+    const selected = runId || this.activeRunId() || runs[0]?.id;
+    if (!selected) return { runs, history: [] };
+    const historyKeys = this.db
+      .prepare(
+        `SELECT a.id FROM analysis_attempts a JOIN analysis_tasks t ON a.task_id=t.id WHERE t.run_id=? ORDER BY a.created_at DESC,a.id ASC LIMIT 30`,
+      )
+      .all(selected)
+      .map((row) => row.id);
+    const history = this.db
+      .prepare(
+        `SELECT a.id,a.state,a.created_at,a.finished_at,a.error,t.id task_id,json_extract(t.source_listing_json,'$.name') name FROM analysis_attempts a JOIN analysis_tasks t ON a.task_id=t.id WHERE a.id IN (${historyKeys.map(() => "?").join(",") || "NULL"}) ORDER BY a.created_at DESC,a.id ASC`,
+      )
+      .all(...historyKeys)
+      .map((row) => ({
+        id: String(row.id),
+        taskId: String(row.task_id),
+        name: String(row.name),
+        state: String(row.state),
+        createdAt: String(row.created_at),
+        finishedAt: nullable(row.finished_at),
+        error: nullable(row.error),
+      }));
+    return { runs, history };
   }
 }
