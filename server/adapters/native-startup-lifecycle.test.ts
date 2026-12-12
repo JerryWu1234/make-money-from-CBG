@@ -47,6 +47,13 @@ function finish() {
 }
 setTimeout(() => {
   if (scenario==='exit') return finish();
+  if (scenario==='setup') {
+    result({kind:'input-ready',version:1});
+    for (const command of ['status','setup','execute','resume','focus'])
+      send({kind:'setup-check',command,actionId:'check-'+command,plan:{unexpected:true}});
+    send({kind:'setup-check',command:'status',actionId:'check-status'});
+    return finish();
+  }
   send({kind:'resume',actionId:'old-resume',context:{stopEpoch:0,browserSessionEpoch:'session'}});
   if (scenario==='cancel') {
     send({kind:'command',command:'stop',actionId:'stop-before-ready'});
@@ -54,7 +61,7 @@ setTimeout(() => {
   }
   record('before-ready');
   if (scenario==='unavailable') {
-    result({kind:'input-unavailable',version:1,error:'input-monitor-startup-failed'});
+    result({kind:'input-unavailable',version:1,error:'input-monitor-startup-failed',permissions:{accessibility:true,inputMonitoring:false,inputMonitorActive:false}});
     return finish();
   }
   if (scenario==='timeout') {
@@ -117,6 +124,12 @@ it("host closes its real Native stdin and terminates once when the service socke
   expect(result.kills).toEqual(["SIGTERM"]);
 });
 
+it("forwards only a fixed permission check to the helper during setup", async () => {
+  const result = await runHost("setup");
+  expect(result.writes).toEqual([{ command: "status", actionId: "check-status" }]);
+  expect(result.kills).toEqual(["SIGTERM"]);
+});
+
 it.each(["startup", "cancel"])(
   "host fences %s commands until the helper is actually ready",
   async (scenario) => {
@@ -138,6 +151,13 @@ it.each(["unavailable", "timeout"])(
     const result = await runHost(scenario);
     expect(result.stdinDestroyed).toBe(true);
     expect(result.writes).toEqual([]);
+    if (scenario === "unavailable")
+      expect(result.messages).toContainEqual({
+        kind: "host-status",
+        stopped: true,
+        reason: "input-monitor-startup-failed",
+        permissions: { accessibility: true, inputMonitoring: false, inputMonitorActive: false },
+      });
     expect(result.kills).toEqual(["SIGTERM"]);
   },
 );
@@ -333,7 +353,18 @@ it.skipIf(process.platform !== "darwin").each([
   async ({ name, definitions, error }) => {
     const result = await runHelper(buildHelper(name, definitions));
     expect(result.code).toBe(1);
-    expect(result.records).toEqual([{ kind: "input-unavailable", version: 1, error }]);
+    expect(result.records).toEqual([
+      {
+        kind: "input-unavailable",
+        version: 1,
+        error,
+        permissions: {
+          accessibility: expect.any(Boolean),
+          inputMonitoring: expect.any(Boolean),
+          inputMonitorActive: false,
+        },
+      },
+    ]);
   },
   10000,
 );

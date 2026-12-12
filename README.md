@@ -40,6 +40,12 @@ Codex CLI 随项目的 `@openai/codex-sdk` 安装，版本由锁文件固定，�
 
 维护者可运行 `node --test scripts/setup-macos-regression.mjs`，在 Mac 临时目录中模拟安装、重试与服务启动，不安装真实组件或启动 Chrome。终端关闭与 `Ctrl+C` 回归使用系统伪终端，需要可用的 `python3`。
 
+### Chrome 扩展安装与权限
+
+在 **采集工作台 → 浏览器运行方式 → 扩展安装与权限** 中准备或更新本地组件。商品分析页也提供同一个入口。准备完成后选择 **启用扩展通路并检测**，按面板提示在 Chrome 加载扩展，在 macOS 系统设置中确认辅助功能和输入监控。返回面板会自动复查。仅使用项目专用浏览器或离线分析时可以跳过。
+
+Chrome 使用 `~/Library/Application Support/CBGAccess/extension/` 中的副本。请直接复制面板显示的路径。更新后在 `chrome://extensions` 重新加载扩展，再整页刷新藏宝阁。详见[安装、迁移和故障处理](./native/cbg-access/README.md)。
+
 ### 开发方式
 
 ```bash

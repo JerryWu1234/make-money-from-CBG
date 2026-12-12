@@ -1,6 +1,7 @@
 (() => {
   if (globalThis.__cbgIsolatedObserver) return;
   const pageId = crypto.randomUUID();
+  const contentBuild = chrome.runtime.getManifest?.().version_name;
   let generation = 1,
     globals = {},
     hasMainRender = false,
@@ -1148,6 +1149,10 @@
         };
       capture(true);
       reply({ pageId, pageGeneration: generation, observerToken });
+      return;
+    }
+    if (message.kind === "setup") {
+      reply({ pageId, contentBuild });
       return;
     }
     if (!["prepare", "revalidate", "locate"].includes(message.kind)) return;

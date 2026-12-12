@@ -66,6 +66,7 @@ function fixture(initial?: unknown, automaticTabs: Record<string, any>[] = []) {
   const chrome = {
     runtime: {
       id: "extension",
+      getManifest: () => ({ version_name: "1.2.0-test" }),
       connectNative,
       onMessage: event("snapshot"),
       onInstalled: event("installed"),
@@ -98,6 +99,8 @@ function fixture(initial?: unknown, automaticTabs: Record<string, any>[] = []) {
         }),
       sendMessage: async (tabId: number, message: any) => {
         tabMessages.push({ ...message, tabId });
+        if (message.kind === "setup")
+          return { pageId: "page-" + tabId, contentBuild: "1.2.0-test" };
         if (message.kind === "revalidate" && defer)
           return new Promise((resolve) => {
             deferredProof = resolve;
@@ -198,6 +201,28 @@ const sender = {
   tab: { id: 1 },
   url: "https://xyq.cbg.163.com/cgi-bin/equipquery.py?act=role",
 };
+it("reports setup status without undoing the user's pause, focusing a tab or starting a bind", async () => {
+  const f = fixture({ autoPaused: true, stopped: true, outbox: [], storageRevision: 2 }, [
+    { id: 1, url: "https://xyq.cbg.163.com/", active: true },
+  ]);
+  await settle();
+  f.handlers.native({ kind: "command", command: "setup", actionId: "check" });
+  await settle();
+  expect(f.sent).toContainEqual(
+    expect.objectContaining({
+      actionId: "check",
+      posted: false,
+      ok: true,
+      paused: true,
+      hasTab: true,
+      extensionBuild: "1.2.0-test",
+    }),
+  );
+  expect(f.saved().autoPaused).toBe(true);
+  expect(f.focusCalls).toEqual([]);
+  expect(f.tabMessages).toEqual([]);
+});
+
 describe("MV3 trust boundary and durable outbox", () => {
   it.each(["size", "buffer"])(
     "%s failure closes the Native connection before persistence and fences a pending proof",

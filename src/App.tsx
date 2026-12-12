@@ -30,6 +30,9 @@ export function App() {
   const [starting, setStarting] = useState(false);
   const [browserMode, setBrowserMode] = useState<BrowserMode>("dedicated");
   const [accessAdapter, setAccessAdapter] = useState<AccessAdapter>("playwright");
+  const [setupOpen, setSetupOpen] = useState(
+    () => new URLSearchParams(location.search).get("setup") === "extension",
+  );
   const [browserSettingsBusy, setBrowserSettingsBusy] = useState(true);
   const browserSettingsBusyRef = useRef(true);
   const active = useRef<AbortController | null>(null);
@@ -142,10 +145,33 @@ export function App() {
       nativeOpenRequested.current = false;
       return;
     }
-    if (browserSettingsBusy || running || crawling || nativeOpenRequested.current) return;
+    if (setupOpen) {
+      nativeOpenRequested.current = true;
+      return;
+    }
+    if (
+      browserSettingsBusy ||
+      running ||
+      crawling ||
+      nativeOpenRequested.current ||
+      transportError ||
+      !result?.connected ||
+      result.error
+    )
+      return;
     nativeOpenRequested.current = true;
+    if (result.url || result.isLoggedIn || result.workflowStep === "completed") return;
     void request(true);
-  }, [nativeMode, browserSettingsBusy, running, crawling, request]);
+  }, [
+    nativeMode,
+    browserSettingsBusy,
+    running,
+    crawling,
+    request,
+    setupOpen,
+    transportError,
+    result,
+  ]);
 
   return (
     <main className="container container-results">
@@ -211,10 +237,10 @@ export function App() {
                 id="open-cbg-btn"
                 className="btn-primary"
                 disabled={browserSettingsBusy || starting || querying || crawling}
-                onClick={() => void request(true)}
+                onClick={() => void request(!nativeMode)}
               >
                 {nativeMode
-                  ? "重新打开藏宝阁首页"
+                  ? "重新检查连接"
                   : starting
                     ? "正在开始…"
                     : querying
@@ -228,7 +254,7 @@ export function App() {
             )}
             <p className="status-note">
               {nativeMode ? (
-                "扩展会绑定当前藏宝阁页面并回显连接、登录状态。登录后请手动点击“全服搜索”；角色列表就绪后采集按钮才可用。"
+                "扩展会自动绑定藏宝阁页面并显示登录状态，无需点击扩展或开始查询。连接有问题时，请打开「扩展安装与权限」。"
               ) : (
                 <>
                   {result?.workPagesVisible
@@ -300,6 +326,19 @@ export function App() {
           </div>
           <aside className="workspace-browser-options" aria-label="浏览器设置">
             <BrowserSettings
+              setupOpen={setupOpen}
+              nativeLoggedIn={
+                nativeMode && !!result?.connected && !!result.isLoggedIn && !transportError
+              }
+              onSetupOpen={(open) => {
+                setSetupOpen(open);
+                if (open) return;
+                const url = new URL(location.href);
+                if (url.searchParams.get("setup") === "extension") {
+                  url.searchParams.delete("setup");
+                  history.replaceState(history.state, "", url);
+                }
+              }}
               active={starting || running || crawling}
               onBusy={setSettingsBusy}
               onMode={setBrowserMode}

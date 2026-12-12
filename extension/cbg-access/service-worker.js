@@ -236,6 +236,29 @@ async function command(message) {
     return;
   }
   try {
+    if (message.command === "setup") {
+      const manifest = chrome.runtime.getManifest();
+      const tabs = (await chrome.tabs.query({ url: ORIGIN + "/*" })).filter(eligibleTab);
+      const tab =
+        tabs.find((t) => t.id === value.bound?.tabId) ?? tabs.find((t) => t.active) ?? tabs[0];
+      const page =
+        tab && !value.autoPaused
+          ? await chrome.tabs.sendMessage(tab.id, { kind: "setup" }).catch(() => null)
+          : null;
+      reply({
+        kind: "command-result",
+        actionId: message.actionId,
+        posted: false,
+        ok: true,
+        extensionId: chrome.runtime.id,
+        extensionBuild: manifest.version_name,
+        paused: value.autoPaused === true,
+        hasTab: !!tab,
+        contentBuild: page?.contentBuild,
+        boundPage: page?.pageId && page.pageId === value.bound?.pageId ? page.pageId : null,
+      });
+      return;
+    }
     if (message.command === "focus") {
       const bound = value.bound,
         context = message.context,

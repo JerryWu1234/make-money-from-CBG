@@ -380,3 +380,46 @@ it("兼容单元素 modes 保存，但拒绝双开、空选择和重复值", asy
   }
   expect(mocks.changeBrowserModes).toHaveBeenCalledOnce();
 });
+
+describe("扩展安装面板的本机边界", () => {
+  const endpoint = "/api/browser/extension-setup";
+  const action = (body: Record<string, unknown>) => {
+    const req = request(endpoint + "/action", "POST", body);
+    req.headers["x-cbg-setup"] = "1";
+    req.headers["content-type"] = "application/json";
+    return req;
+  };
+  it("拒绝跨站、缺少来源、外部主机名和普通表单", async () => {
+    expect((await invoke(request(endpoint))).statusCode).toBe(403);
+    for (const headers of [
+      { origin: "https://example.org" },
+      { origin: undefined },
+      { host: "example.org", origin: "http://example.org" },
+      { "content-type": "text/plain" },
+    ]) {
+      const req = action({ action: "accessibility" });
+      Object.assign(req.headers, headers);
+      expect((await invoke(req)).statusCode).toBe(403);
+    }
+  });
+  it("拒绝自定义程序、目录、扩展 ID 和无版本写入", async () => {
+    for (const body of [
+      { action: "shell" },
+      { action: "open-folder", path: "/fake" },
+      { action: "show-node", command: "echo" },
+      { action: "install" },
+      { action: "install", revision: "0".repeat(64), extensionId: "a".repeat(32) },
+    ])
+      expect((await invoke(action(body))).statusCode).toBe(400);
+  });
+  it.skipIf(process.platform !== "darwin")("任务运行期间不准安装或打开系统设置", async () => {
+    mocks.isCrawling.mockReturnValue(true);
+    for (const name of ["install", "accessibility", "open-home"]) {
+      const req = action(
+        name === "install" ? { action: name, revision: "b".repeat(64) } : { action: name },
+      );
+      expect((await invoke(req)).statusCode).toBe(409);
+    }
+    expect(mocks.openCbg).not.toHaveBeenCalled();
+  });
+});
