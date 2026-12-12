@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { AnalysisProfile, ValuationSettings } from "./valuation-types";
 import { parseTravelHeatRanks } from "./market-travel";
+import { recommendationsChanged } from "./recommendation-events";
 
 export const EXPIRED_MARKET_NOTICE =
   "本批次区服行情已过期，请刷新行情并按当前设置重新分析；旧结果保留";
@@ -175,6 +176,7 @@ export async function refreshMarket(
     db.prepare(
       "INSERT INTO analysis_market VALUES(1,?) ON CONFLICT(id) DO UPDATE SET snapshot_json=excluded.snapshot_json",
     ).run(JSON.stringify({ fetchedAt, servers }));
+    recommendationsChanged(db);
     return servers;
   })();
   try {

@@ -1905,6 +1905,16 @@ body:has(.analysis-page) #root {
 .email-rule p {
   margin-top: 4px;
 }
+.email-refresh {
+  float: right;
+  margin-left: 8px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--accent-color);
+  font: inherit;
+  cursor: pointer;
+}
 .email-wide {
   grid-column: 1 / -1;
 }

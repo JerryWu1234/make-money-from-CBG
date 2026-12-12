@@ -6,6 +6,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { textHash } from "./contract";
 import type { AnalysisProfile, ValuationSettings } from "./valuation-types";
 import { marketServers } from "./market";
+import { recommendationsChanged } from "./recommendation-events";
 import { EQUIPMENT_SIMILAR_POLICY_VERSION, SIMILAR_POLICY_VERSION } from "./pricing-estimate";
 import { RECOMMENDED_BUY_FACTOR, RECOMMENDED_RULES } from "./valuation-settings";
 import { BARE_ROLE_TEMPLATE } from "./bare-role-prompt";
@@ -234,7 +235,7 @@ function savedConditionRules(value: unknown): unknown {
 export function loadProfile(
   db: DatabaseSync,
   file = PROMPT_FILE,
-  options: { allowExpiredMarket?: boolean } = {},
+  options: { allowExpiredMarket?: boolean; listingKeys?: readonly string[] } = {},
 ) {
   initialize(db);
   const row = db.prepare("SELECT settings_json FROM analysis_settings WHERE id=1").get();
@@ -262,11 +263,17 @@ export function loadProfile(
   const manual = normalized.servers.filter(
     (row: ValuationSettings["servers"][number]) => row.source !== "auto",
   );
+  // A notification for individual listings needs only their market and confirmation data.
+  const keys = options.listingKeys;
   const listed = new Set(
     db.prepare("SELECT 1 FROM sqlite_master WHERE name='listings'").get()
       ? db
-          .prepare("SELECT server_id FROM listings GROUP BY server_id")
-          .all()
+          .prepare(
+            keys
+              ? "SELECT DISTINCT server_id FROM listings WHERE key IN (SELECT value FROM json_each(?))"
+              : "SELECT server_id FROM listings GROUP BY server_id",
+          )
+          .all(...(keys ? [JSON.stringify(keys)] : []))
           .map((row) => String(row.server_id))
       : [],
   );
@@ -279,7 +286,7 @@ export function loadProfile(
     ...normalized,
     servers: [...manual, ...available],
   });
-  const confirmations = loadAscendedSchoolFormulaConfirmations(db);
+  const confirmations = loadAscendedSchoolFormulaConfirmations(db, keys);
   // A streaming batch must retain the original market facts for roles captured later.
   return {
     ...profile,
@@ -324,6 +331,7 @@ export function saveProfile(db: DatabaseSync, input: unknown, file = PROMPT_FILE
       }),
     );
     db.exec("COMMIT");
+    recommendationsChanged(db);
     return next;
   } catch (error) {
     db.exec("ROLLBACK");

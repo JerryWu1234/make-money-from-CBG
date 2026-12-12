@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { recommendationsChanged } from "../analysis/recommendation-events";
 import { AccessGovernor, type AccessContext, type CrawlLease } from "../access";
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
@@ -322,12 +323,13 @@ export class CrawlStore {
     return !!this.db.prepare("SELECT 1 FROM listings WHERE key=?").get(key);
   }
   observe(item: Listing, lane: CrawlLane = "old"): boolean {
-    return this.progressWrite(() => {
+    let changed = false;
+    const seen = this.progressWrite(() => {
       if (lane !== "new" && lane !== "old") throw new Error("采集任务来源无效");
       const now = new Date().toISOString();
       const old = this.db
         .prepare(
-          "SELECT url, ordersn, status, selling_time, detail_json, json_extract(detail_json,'$.captureVersion') AS version,json_array_length(json_extract(detail_json,'$.valuation.issues')) AS valuation_issues,json_extract(detail_json,'$.equipmentCapture.complete') AS equipment_complete,json_array_length(json_extract(detail_json,'$.equipmentCapture.issues')) AS equipment_issues,json_extract(detail_json,'$.petCapture.complete') AS pet_complete,json_array_length(json_extract(detail_json,'$.petCapture.issues')) AS pet_issues FROM listings WHERE key=?",
+          "SELECT url, ordersn, listing_json, status, selling_time, detail_json, json_extract(detail_json,'$.captureVersion') AS version,json_array_length(json_extract(detail_json,'$.valuation.issues')) AS valuation_issues,json_extract(detail_json,'$.equipmentCapture.complete') AS equipment_complete,json_array_length(json_extract(detail_json,'$.equipmentCapture.issues')) AS equipment_issues,json_extract(detail_json,'$.petCapture.complete') AS pet_complete,json_array_length(json_extract(detail_json,'$.petCapture.issues')) AS pet_issues FROM listings WHERE key=?",
         )
         .get(item.key);
       // 同一商品重新上架时更新原记录、重采详情，不插入重复商品。
@@ -343,6 +345,8 @@ export class CrawlStore {
         !hasUnconfirmedEmptyEquipment(old.detail_json ? JSON.parse(String(old.detail_json)) : null);
       const url =
         item.url || (old?.ordersn === item.ordersn && typeof old.url === "string" ? old.url : "");
+      const listingJson = JSON.stringify(compactListing({ ...item, url }));
+      changed = complete && old.listing_json !== listingJson;
       this.db
         .prepare(`INSERT INTO listings(key,server_id,eid,ordersn,url,selling_time,created_time,name,price,listing_json,first_seen_at,last_seen_at)
       VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET ordersn=excluded.ordersn,url=excluded.url,selling_time=excluded.selling_time,
@@ -357,7 +361,7 @@ export class CrawlStore {
           item.createdTime,
           item.name,
           item.price,
-          JSON.stringify(compactListing({ ...item, url })),
+          listingJson,
           now,
           now,
         );
@@ -374,6 +378,8 @@ export class CrawlStore {
           .run(item.key);
       return complete || old?.status === "unavailable";
     });
+    if (changed) recommendationsChanged(this.db, [item.key]);
+    return seen;
   }
   /** Steady-state dispatch reads only queued metadata; legacy validation stays in retryItems. */
   pendingItems(): Listing[] {
@@ -646,6 +652,8 @@ export class CrawlStore {
           .run(JSON.stringify(checkpoint));
       this.rememberAttemptRevision(item.key);
       this.db.exec("COMMIT");
+      // A recapture can restore a match with a previously completed analysis.
+      if (complete && current?.collected_at) recommendationsChanged(this.db, [item.key]);
       return complete;
     } catch (error) {
       this.db.exec("ROLLBACK");

@@ -19,6 +19,8 @@ import { analysisConcurrency, DEFAULT_ANALYSIS_CONCURRENCY } from "./types";
 import { assertServiceOpen } from "../service-lifecycle";
 import { confirmAscendedSchoolFormula } from "./school-confirmation";
 import { overviewOffThread, shutdownOverviewWorkers } from "./overview-worker";
+import { onRecommendationChange } from "./recommendation-events";
+import { notifyRecommendationChanges } from "../notifications/service";
 
 type AnalysisService = {
   store: AnalysisStore;
@@ -31,6 +33,7 @@ function service() {
   // A page or Vite module reload must keep the in-flight queue and its abort controller.
   if (!analysis || (!(analysis.store instanceof AnalysisStore) && !analysis.runner.isRunning())) {
     const store = new AnalysisStore(crawlDatabase());
+    onRecommendationChange(store.db, notifyRecommendationChanges);
     analysis = runtime[serviceKey] = {
       store,
       runner: new AnalysisRunner(store, prepareAnalysisClient),
@@ -81,35 +84,38 @@ export async function analysisOverviewAsync(
   const store = service().store;
   store.recover();
   const profile = loadProfile(store.db, PROMPT_FILE, { allowExpiredMarket: true });
-  const overview = await readOverview(store, { ...options, currentProfile: profile }, signal);
+  const file = databaseFile(store);
+  const query = { ...options, currentProfile: profile };
+  const overview = await (file
+    ? overviewOffThread(file, query, signal)
+    : store.overviewAsync(query, signal));
   return { ...overview, ...store.progress(options), ...overviewStatus(profile) };
 }
-function readOverview(
-  store: AnalysisStore,
-  options: Parameters<AnalysisStore["overview"]>[0],
-  signal?: AbortSignal,
-): ReturnType<AnalysisStore["overviewAsync"]> {
-  const file = String(store.db.prepare("PRAGMA database_list").get()?.file || "");
-  return file ? overviewOffThread(file, options, signal) : store.overviewAsync(options, signal);
+function databaseFile(store: AnalysisStore) {
+  return String(store.db.prepare("PRAGMA database_list").get()?.file || "");
 }
 
-export async function pendingRecommendationEmail(recipientHash: string, signal: AbortSignal) {
+export async function pendingRecommendationEmail(
+  recipientHash: string,
+  signal: AbortSignal,
+  changedKeys?: string[],
+) {
   const store = service().store;
-  const currentProfile = loadProfile(store.db, PROMPT_FILE, { allowExpiredMarket: true });
-  const { ranking } = await readOverview(
-    store,
-    {
-      currentProfile,
-      unsentFor: recipientHash,
-      summary: true,
-      includeRecords: false,
-      includeResults: false,
-      scope: "complete",
-    },
-    signal,
-  );
+  const currentProfile = loadProfile(store.db, PROMPT_FILE, {
+    allowExpiredMarket: true,
+    listingKeys: changedKeys,
+  });
+  const file = databaseFile(store);
+  const query = { currentProfile, unsentFor: recipientHash, keys: changedKeys };
+  const { ranking, rankingPagination } = await (file
+    ? overviewOffThread(file, query, signal)
+    : store.emailRanking(query, signal));
   const keys = ranking.map((item) => item.key);
-  return { ranking, markSent: () => store.markRecommendationsEmailed(recipientHash, keys) };
+  return {
+    ranking,
+    hasMore: (rankingPagination?.total ?? 0) > keys.length,
+    markSent: () => store.markRecommendationsEmailed(recipientHash, keys),
+  };
 }
 export function analysisProgress(options: Parameters<AnalysisStore["progress"]>[0]) {
   const current = service();

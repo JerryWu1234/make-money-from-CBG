@@ -64,7 +64,7 @@ function EmailDialog({ onClose }: { onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [status, setStatus] = useState<EmailStatus>();
   const [draft, setDraft] = useState<EmailSettings>();
-  const [busy, setBusy] = useState<Action>();
+  const [busy, setBusy] = useState<Action | "refresh">();
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
 
@@ -91,31 +91,13 @@ function EmailDialog({ onClose }: { onClose: () => void }) {
     };
   }, []);
 
-  useEffect(() => {
-    if (!status?.enabled || busy) return;
-    const controller = new AbortController();
-    const timer = setTimeout(() => {
-      void request<EmailStatus>(undefined, undefined, controller.signal)
-        .then((next) => {
-          if (!controller.signal.aborted) setStatus(next);
-        })
-        .catch(() => {
-          if (!controller.signal.aborted) setError("无法刷新发送状态，请重新打开邮件通知");
-        });
-    }, 5000);
-    return () => {
-      clearTimeout(timer);
-      controller.abort();
-    };
-  }, [status, busy]);
-
   function change(fields: Partial<EmailSettings>) {
     setDraft((old) => old && { ...old, ...fields });
     setError("");
     setNotice("");
   }
 
-  async function apply(action: Action) {
+  async function apply(action: Action | "refresh") {
     if (!draft || busy) return;
     if (action === "clear" && !window.confirm("关闭通知并从系统钥匙串删除邮箱设置和应用专用密码？"))
       return;
@@ -123,7 +105,9 @@ function EmailDialog({ onClose }: { onClose: () => void }) {
     setNotice("");
     setBusy(action);
     try {
-      if (action === "test") {
+      if (action === "refresh") {
+        setStatus(await request<EmailStatus>());
+      } else if (action === "test") {
         await request("test", draft);
         setNotice(`Gmail 已接受发往 ${draft.recipient} 的测试邮件。测试不会保存更改。`);
       } else {
@@ -188,8 +172,8 @@ function EmailDialog({ onClose }: { onClose: () => void }) {
                 新商品上榜时发邮件
               </label>
               <p>
-                首次汇总未隐藏的推荐，此后本地服务每分钟检查一次。每封最多 50
-                件，同一商品只向每个收件人通知一次。
+                新商品符合推荐条件后立即发信。首次开启会汇总当前未隐藏的推荐。每封最多 50
+                件，同一商品只向每个收件人发送一次。
               </p>
             </div>
             <div className="analysis-settings-grid">
@@ -227,15 +211,21 @@ function EmailDialog({ onClose }: { onClose: () => void }) {
                 />
               </label>
               <p className="email-wide">
-                先为发件账号开启两步验证，再去 Google{" "}
-                <a
-                  href="https://myaccount.google.com/apppasswords"
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  创建应用专用密码
-                </a>
-                。请勿填写登录密码。设置保存在本机系统钥匙串。
+                {keepPassword ? (
+                  "默认使用本机已保存的发件邮箱和应用专用密码。更换发件邮箱时需填写新密码。"
+                ) : (
+                  <>
+                    先为发件账号开启两步验证，再去 Google{" "}
+                    <a
+                      href="https://myaccount.google.com/apppasswords"
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      创建应用专用密码
+                    </a>
+                    。请勿填写登录密码。设置保存在本机系统钥匙串。
+                  </>
+                )}
               </p>
               <label className="email-wide">
                 收件邮箱
@@ -278,8 +268,16 @@ function EmailDialog({ onClose }: { onClose: () => void }) {
           )}
           {status.enabled && (
             <div className="email-activity">
+              <button
+                className="email-refresh"
+                type="button"
+                disabled={!!busy}
+                onClick={() => void apply("refresh")}
+              >
+                {busy === "refresh" ? "刷新中…" : "刷新状态"}
+              </button>
               <p>
-                {status.lastCheckedAt ? `上次检查 ${time(status.lastCheckedAt)}` : "等待首次检查"}
+                {status.lastCheckedAt ? `最近处理 ${time(status.lastCheckedAt)}` : "已开启上榜通知"}
               </p>
               {status.lastSentAt && (
                 <p>

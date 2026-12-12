@@ -144,6 +144,30 @@ it("校验收发人、开关、密码和同源请求，不向其他站点提供�
   expect(mocks.credentials).toBeNull();
 });
 
+it("重启后以已保存的邮箱设置为默认值，单独改收件人无需再次提交发件人和密码", async () => {
+  await call("/save", draft);
+  await shutdownEmailNotifications();
+  const recipient = "updated@example.org";
+  expect((await call("/save", { recipient })).body).toMatchObject({
+    enabled: false,
+    sender: "sender@gmail.com",
+    senderName: draft.senderName,
+    recipient,
+    hasPassword: true,
+  });
+  expect((await call("/test", {})).status).toBe(200);
+  expect(mocks.createTransport).toHaveBeenCalledWith(
+    expect.objectContaining({
+      auth: { user: "sender@gmail.com", pass: "abcdefghijklmnop" },
+    }),
+  );
+  expect(mocks.sendMail).toHaveBeenCalledWith(expect.objectContaining({ to: recipient }));
+  expect((await call("/save", { sender: "other@gmail.com" })).status).toBe(400);
+  expect((await call("/save", { sender: "" })).status).toBe(400);
+  await call("/clear", {});
+  expect((await call("/test", {})).status).toBe(400);
+});
+
 it("认证、连接、拒收及存储失败不会暴露原始错误或误报成功", async () => {
   mocks.sendMail
     .mockRejectedValueOnce(Object.assign(new Error("secret abcd"), { code: "EAUTH" }))
