@@ -5,8 +5,6 @@ import type {
   EquipmentPricingSnapshot,
 } from "../server/analysis/equipment-pricing";
 import type { ValuationResult } from "../server/analysis/valuation-types";
-import { DEFAULT_EQUIPMENT_BASELINE_PRICES } from "../server/analysis/equipment-baseline";
-import { EquipmentBaselinePriceFields } from "./AnalysisSettings";
 import { EquipmentPricingView } from "./EquipmentPricingView";
 import { ValuationResultView } from "./ValuationResultView";
 import { AssetCounts } from "./AssetCounts";
@@ -556,25 +554,6 @@ describe("默认价设置和整体估值显示", () => {
     expect(html).toContain("资料未采齐");
     expect(html).not.toContain("无装备");
     expect(html).not.toContain("无宝宝");
-  });
-  it("默认60/90/100留空，70/80历史值保留，梦幻币输入只接受正整数", () => {
-    const html = renderToStaticMarkup(<EquipmentBaselinePriceFields onChange={() => {}} />);
-    expect((html.match(/value=""/g) || []).length).toBe(6);
-    for (const value of [110000, 80000, 480000, 400000]) expect(html).toContain(`value="${value}"`);
-    expect((html.match(/min="1" step="1"/g) || []).length).toBe(10);
-    expect(html).toContain("60级环装");
-    expect(html).toContain("90级普通白板");
-    expect(html).toContain("留空表示暂不计价");
-    expect(html).toContain("不是实时藏宝阁报价");
-    expect(html).toContain("仅适用于三年外区服");
-    const edited = renderToStaticMarkup(
-      <EquipmentBaselinePriceFields
-        prices={{ ...DEFAULT_EQUIPMENT_BASELINE_PRICES, "90": { weapon: 100000, armor: null } }}
-        onChange={() => {}}
-      />,
-    );
-    expect(edited).toContain('value="100000"');
-    expect(DEFAULT_EQUIPMENT_BASELINE_PRICES["90"].weapon).toBeNull();
   });
   it("完整/部分参考区间实际含默认价时明确未实时核实，纯相似文案保持", () => {
     const full = renderToStaticMarkup(<ValuationResultView result={valuation()} />);

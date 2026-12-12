@@ -33,6 +33,10 @@ const runtime = vi.hoisted(() => ({
   getBrowser: vi.fn(),
   crawlDatabase: vi.fn(),
 }));
+// These offline fixtures supply fake Playwright pages. Never use the live extension adapter.
+vi.mock("../browser-settings", () => ({
+  browserSettings: () => ({ accessAdapter: "playwright" }),
+}));
 vi.mock("../session", () => ({
   createHiddenPage: runtime.createHiddenPage,
   getBrowser: runtime.getBrowser,

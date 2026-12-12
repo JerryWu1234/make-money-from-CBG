@@ -47,6 +47,8 @@ async function mount(
     statusFailures: 0,
     opens: 0,
     captureStarts: 0,
+    captureConcurrency: undefined as number | undefined,
+    analysisStarts: 0,
     saves: [] as BrowserMode[][],
     visibilitySaves: [] as boolean[],
     saveGate: undefined as Promise<void> | undefined,
@@ -147,7 +149,11 @@ async function mount(
               : undefined,
           };
           break;
+        case "/api/analysis/start":
+          state.analysisStarts++;
+          return route.fulfill({ status: 400, json: { error: "采集页不应单独启动分析" } });
         case "/api/crawl/start":
+          state.captureConcurrency = route.request().postDataJSON().concurrency;
           state.captureStarts++;
           state.crawlRunning = true;
           body = crawlStatus(true, true);
@@ -406,7 +412,8 @@ for (const mode of ["dedicated", "daily"] as const) {
   });
 }
 
-test("扩展模式自动等待官网列表，不要求开始查询或工具栏点击，也不展示CDP设置", async ({ page }) => {
+test("扩展连接不触发采集或分析，点击采集时只发送一次并发为 1 的采集请求", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("cbg-crawl-concurrency", "8"));
   const state = await mount(page, {
     mode: "daily",
     accessAdapter: "extension-native",
@@ -415,18 +422,29 @@ test("扩展模式自动等待官网列表，不要求开始查询或工具栏�
   });
   await expect(page.getByRole("heading", { name: "藏宝阁角色采集", exact: true })).toBeVisible();
   await expect(page.getByRole("region", { name: "角色查询流程" })).toHaveCount(0);
-  await expect(page.locator("#open-cbg-btn")).toHaveCount(0);
   await expect(page.getByRole("checkbox", { name: /使用日常 Chrome/ })).toHaveCount(0);
-  await expect(page.getByText("无需点击扩展或开始查询。", { exact: false })).toBeVisible();
-  expect(state.opens).toBe(0);
+  await expect.poll(() => state.opens).toBe(1);
   expect(state.captureStarts).toBe(0);
+  expect(state.analysisStarts).toBe(0);
+  const count = page.getByRole("spinbutton", { name: "并发抓取数" });
+  await expect(count).toHaveValue("1");
+  await expect(count).toBeDisabled();
   state.ready = true;
-  await expect(page.getByRole("button", { name: "开始采集详情", exact: true })).toBeEnabled();
-  expect(state.opens).toBe(0);
+  state.queryRunning = false;
+  state.statusOverride = { url: "http://browser-settings.test/role" };
+  const capture = page.getByRole("button", { name: "开始采集详情", exact: true });
+  await expect(capture).toBeEnabled();
+  await expect(page.locator("#open-cbg-btn")).toHaveCount(0);
   expect(state.captureStarts).toBe(0);
+  await capture.click();
+  await expect.poll(() => state.captureStarts).toBe(1);
+  expect(state.captureConcurrency).toBe(1);
+  expect(state.opens).toBe(1);
+  expect(state.analysisStarts).toBe(0);
+  expect(await page.evaluate(() => localStorage.getItem("cbg-crawl-concurrency"))).toBe("8");
 });
 
-test("切到扩展通路后旧浏览器就绪状态失效，等待自动观察而不启动查询", async ({ page }) => {
+test("切到扩展通路后旧浏览器就绪状态失效，只连接首页，不启动采集和分析", async ({ page }) => {
   const state = await mount(page, { mode: "daily", ready: true, checkpoint: false });
   const capture = page.getByRole("button", { name: "开始采集详情", exact: true });
   await expect(capture).toBeEnabled();
@@ -434,30 +452,34 @@ test("切到扩展通路后旧浏览器就绪状态失效，等待自动观察�
     .getByRole("combobox", { name: "官网交互通路", exact: true })
     .selectOption("extension-native");
   await expect(page.getByRole("heading", { name: "藏宝阁角色采集", exact: true })).toBeVisible();
+  await expect.poll(() => state.opens).toBe(1);
   await expect(capture).toBeDisabled();
-  await expect(page.locator("#open-cbg-btn")).toHaveCount(0);
-  expect(state.opens).toBe(0);
   expect(state.captureStarts).toBe(0);
   state.ready = true;
+  state.queryRunning = false;
   await expect(capture).toBeEnabled();
-  expect(state.opens).toBe(0);
+  expect(state.opens).toBe(1);
   expect(state.captureStarts).toBe(0);
+  expect(state.analysisStarts).toBe(0);
 });
 
-test("扩展连接检查只读取状态，不发起恢复或业务查询", async ({ page }) => {
+test("扩展状态轮询从断开中恢复，不重复开页或启动采集和分析", async ({ page }) => {
   const state = await mount(page, {
     mode: "daily",
     accessAdapter: "extension-native",
     ready: false,
     checkpoint: false,
   });
+  await expect.poll(() => state.opens).toBe(1);
   state.statusFailures = 5;
-  const check = page.getByRole("button", { name: "重新检查连接", exact: true });
-  await expect(check).toBeVisible();
+  await expect(page.getByText("模拟扩展状态读取失败", { exact: false })).toBeVisible();
   const before = state.statusReads;
   state.statusFailures = 0;
-  await check.click();
+  state.queryRunning = false;
+  state.ready = true;
   await expect.poll(() => state.statusReads).toBeGreaterThan(before);
-  expect(state.opens).toBe(0);
+  await expect(page.getByRole("button", { name: "开始采集详情", exact: true })).toBeEnabled();
+  expect(state.opens).toBe(1);
   expect(state.captureStarts).toBe(0);
+  expect(state.analysisStarts).toBe(0);
 });

@@ -16,7 +16,6 @@ const mocks = vi.hoisted(() => ({
   startCrawl: vi.fn(),
   startAnalysis: vi.fn(),
   openCbg: vi.fn(),
-  checkEquipment: vi.fn(),
   disableScanSchedule: vi.fn(),
   record: vi.fn(),
   crawlDatabase: vi.fn(),
@@ -30,13 +29,16 @@ vi.mock("./official-access", () => ({
   openOfficialRecovery: mocks.openOfficialRecovery,
   recoverOfficialAccess: mocks.recoverOfficialAccess,
 }));
+vi.mock("./browser-settings", async (original) => ({
+  ...(await original<typeof import("./browser-settings")>()),
+  browserSettings: () => ({ mode: "dedicated", accessAdapter: "playwright" }),
+}));
 vi.mock("./session", () => mocks);
 vi.mock("./cbg", () => mocks);
 vi.mock("./browser", () => mocks);
 vi.mock("./crawler/controller", () => mocks);
 vi.mock("./crawler/schedule", () => mocks);
 vi.mock("./analysis/controller", () => mocks);
-vi.mock("./analysis/equipment-check", () => mocks);
 vi.mock("./diagnostics", () => ({ diagnostics: { record: mocks.record } }));
 
 function request(pathname: string, method = "GET", body: Record<string, unknown> = {}) {
@@ -307,7 +309,8 @@ it.each([
   "/api/browser/open",
   "/api/crawl/start",
   "/api/analysis/start",
-  "/api/analysis/equipment/check",
+  "/api/analysis/resume",
+  "/api/analysis/retry",
 ])("模式切换锁阻止 %s 启动，并在拒绝后释放 pending", async (pathname) => {
   const { browserControl } = await import("./browser-settings");
   browserControl.changing = true;
@@ -318,7 +321,7 @@ it.each([
     expect(mocks.openCbg).not.toHaveBeenCalled();
     expect(mocks.startCrawl).not.toHaveBeenCalled();
     expect(mocks.startAnalysis).not.toHaveBeenCalled();
-    expect(mocks.checkEquipment).not.toHaveBeenCalled();
+    expect(browserControl.analysisPending).toBe(0);
     expect(mocks.getBrowser).not.toHaveBeenCalled();
   } finally {
     browserControl.changing = false;

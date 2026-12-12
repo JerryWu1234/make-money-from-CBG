@@ -131,6 +131,7 @@ export class AnalysisRunner {
     sampleSize = 1,
     productKeys?: string[],
     concurrency = DEFAULT_ANALYSIS_CONCURRENCY,
+    signal?: AbortSignal,
   ) {
     assertServiceOpen();
     analysisConcurrency(concurrency);
@@ -150,6 +151,7 @@ export class AnalysisRunner {
     if (sample && !this.store.counts().complete)
       throw new Error("暂无详情完整的商品，请先采集商品详情");
     const client = await this.client(provider, selectedModel);
+    signal?.throwIfAborted();
     assertServiceOpen();
     // The lease also protects the await above and separate local Node services.
     const afterConnect = this.currentActivity();
@@ -196,7 +198,7 @@ export class AnalysisRunner {
       throw error;
     }
   }
-  async resume(id: string, retryFailed = false, concurrency?: number) {
+  async resume(id: string, retryFailed = false, concurrency?: number, signal?: AbortSignal) {
     assertServiceOpen();
     if (concurrency !== undefined) analysisConcurrency(concurrency);
     if (this.active) {
@@ -224,6 +226,7 @@ export class AnalysisRunner {
     if (run.calculationVersion && run.calculationVersion !== CALCULATION_VERSION)
       throw new Error("估值规则已更新，请按新规则开始分析；旧结果仍可查看");
     const client = await this.client(run.provider, run.model);
+    signal?.throwIfAborted();
     assertServiceOpen();
     const afterConnect = this.currentActivity();
     if (afterConnect) {

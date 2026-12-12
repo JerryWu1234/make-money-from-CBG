@@ -325,7 +325,9 @@ export function ValuationResultView({
       )}
       <ConditionReviewView review={result.condition_review} />
       <details className="analysis-valuation-details" open={expanded || !comparison}>
-        <summary>查看估值依据与查价记录</summary>
+        <summary>
+          {result.asset_scope === "body" ? "查看估值依据" : "查看估值依据与查价记录"}
+        </summary>
         {comparison && <p>{result.reason}</p>}
         {comparison && result.price_difference_ratio != null && (
           <p>

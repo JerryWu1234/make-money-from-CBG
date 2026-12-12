@@ -80,23 +80,23 @@ const postRoutes = new Set([
   "/api/analysis/recommendation/view",
 ]);
 
-const controlRoutes = new Set([
+const captureRoutes = [
   "/api/browser/open",
   "/api/browser/full-search",
   "/api/crawl/start",
   "/api/crawl/backfill",
+];
+const analysisRoutes = new Set([
   "/api/analysis/start",
   "/api/analysis/resume",
   "/api/analysis/retry",
 ]);
+const controlRoutes = new Set([...captureRoutes, ...analysisRoutes]);
 const browserUseRoutes = new Set([
-  ...controlRoutes,
+  ...captureRoutes,
   "/api/access/open",
   "/api/access/recover",
   "/api/access/resume",
-  "/api/analysis/equipment/check",
-  "/api/analysis/pet/check",
-  "/api/analysis/pet-gear/check",
 ]);
 
 async function verifyRequestBody(request: IncomingMessage, limit = 4096) {
@@ -153,14 +153,8 @@ async function resumeAccessForUser(mode: "resume" | "open" | "capture", revision
     ((!nativeMode && !nativeNeedsResume) || mode === "open")
   )
     return state;
-  const analysis = await import("./analysis/controller");
   const browser = await import("./cbg");
-  if (
-    crawler.isCrawling() ||
-    analysis.isAnalyzing() ||
-    browser.isBrowserWorkflowRunning() ||
-    browserControl.pending > 1
-  )
+  if (crawler.isCrawling() || browser.isBrowserWorkflowRunning() || browserControl.pending > 1)
     throw new AccessGateError(
       "inflight_action",
       "仍有正在运行的任务，请先暂停或等待结束后重试",
@@ -253,12 +247,18 @@ async function resumeAccessForUser(mode: "resume" | "open" | "capture", revision
 }
 
 export async function apiMiddleware(req: IncomingMessage, res: ServerResponse, next: () => void) {
-  const control = browserUseRoutes.has(req.url?.split("?")[0] || "");
-  if (control) browserControl.pending++;
+  const path = req.url?.split("?")[0] || "";
+  // Bare-role analysis blocks configuration changes, but never owns the CBG page.
+  const counter = browserUseRoutes.has(path)
+    ? "pending"
+    : analysisRoutes.has(path)
+      ? "analysisPending"
+      : null;
+  if (counter) browserControl[counter]++;
   try {
     await handleApi(req, res, next);
   } finally {
-    if (control) browserControl.pending--;
+    if (counter) browserControl[counter]--;
   }
 }
 
@@ -369,7 +369,22 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, next: () => 
               : 4096,
           )
         : {};
-    if (browserUseRoutes.has(pathname) && browserControl.changing) throw browserBusyError();
+    if ((browserUseRoutes.has(pathname) || analysisRoutes.has(pathname)) && browserControl.changing)
+      throw browserBusyError();
+    // Old tabs and scripts must not silently start a different task or open a market page.
+    if (
+      pathname === "/api/crawl/settings" ||
+      pathname === "/api/crawl/settings/save" ||
+      pathname === "/api/analysis/equipment/check" ||
+      pathname === "/api/analysis/pet/check" ||
+      pathname === "/api/analysis/pet-gear/check" ||
+      (pathname === "/api/analysis/start" &&
+        (body as Record<string, unknown>).equipmentOnly === true)
+    ) {
+      res.statusCode = 410;
+      res.end(JSON.stringify({ error: "装备和宝宝官网查价已移除，请使用裸号分析。" }));
+      return;
+    }
     if (pathname.startsWith("/api/access/")) {
       const { crawlDatabase } = await import("./crawler/controller");
       const access = await import("./official-access");
@@ -441,6 +456,7 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, next: () => 
       ]);
       const busy = () =>
         browserControl.pending > 0 ||
+        browserControl.analysisPending > 0 ||
         workflow.isBrowserWorkflowRunning() ||
         capture.isCrawling() ||
         analysis.isAnalyzing();
@@ -517,29 +533,6 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, next: () => 
       return;
     }
     if (pathname.startsWith("/api/analysis/")) {
-      switch (pathname) {
-        case "/api/analysis/equipment/check":
-        case "/api/analysis/pet/check":
-        case "/api/analysis/pet-gear/check": {
-          if (res.destroyed) return;
-          const controller = new AbortController();
-          const cancel = () => controller.abort(new Error("查价请求已断开"));
-          res.once("close", cancel);
-          try {
-            const check =
-              pathname === "/api/analysis/pet-gear/check"
-                ? (await import("./analysis/pet-gear-check")).checkPetGear
-                : pathname === "/api/analysis/pet/check"
-                  ? (await import("./analysis/pet-check")).checkPet
-                  : (await import("./analysis/equipment-check")).checkEquipment;
-            const result = await check(body as Record<string, unknown>, controller.signal);
-            if (!res.destroyed) res.end(JSON.stringify(result));
-          } finally {
-            res.removeListener("close", cancel);
-          }
-          return;
-        }
-      }
       const analysis = await import("./analysis/controller");
       const params = new URL(req.url!, expectedOrigin).searchParams;
       const input = body as Record<string, unknown>;
@@ -662,7 +655,6 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, next: () => 
             (input.model as string | undefined) || undefined,
             (input.sampleSize as number | undefined) ?? 1,
             productKeys,
-            input.equipmentOnly === true,
             analysisConcurrency(input.concurrency),
           );
           break;
@@ -775,12 +767,6 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, next: () => 
       const params = new URL(req.url!, expectedOrigin).searchParams;
       let result: unknown;
       switch (pathname) {
-        case "/api/crawl/settings":
-          result = crawler.equipmentAnalysisSettings();
-          break;
-        case "/api/crawl/settings/save":
-          result = crawler.setEquipmentAnalysis((body as Record<string, unknown>).analyzeEquipment);
-          break;
         case "/api/crawl/start":
         case "/api/crawl/backfill":
           {
@@ -874,7 +860,10 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, next: () => 
           result = crawler.savedDetail(params.get("key") || "");
           break;
         default:
-          result = crawler.crawlStatus();
+          result = {
+            ...crawler.crawlStatus(),
+            analysis: (await import("./analysis/controller")).captureAnalysisStatus(),
+          };
       }
       res.end(JSON.stringify(result));
       return;

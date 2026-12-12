@@ -1,13 +1,18 @@
+import { AsyncResource } from "node:async_hooks";
 import { afterEach, expect, it, vi } from "vite-plus/test";
 import { CrawlStore } from "./store";
+import { analysisRecord } from "../../tests/fixtures/analysis";
 import { officialGovernor } from "../official-access";
 const f = vi.hoisted(() => ({
   idle: false,
   stopped: false,
   crawl: vi.fn(),
   enqueue: vi.fn(),
+  autoStart: vi.fn(),
+  connect: vi.fn(),
   adapter: undefined as any,
 }));
+vi.mock("../diagnostics", () => ({ diagnostics: { record: vi.fn() } }));
 vi.mock("../browser-settings", () => ({
   browserSettings: () => ({ accessAdapter: "extension-native" }),
 }));
@@ -20,7 +25,16 @@ vi.mock("../adapters/native-query-health", () => ({
   bindNativeCrawlSource: () => ({ source: {}, context: () => undefined }),
 }));
 vi.mock("./runner", () => ({ crawl: f.crawl, validateCrawlOptions: () => {} }));
-vi.mock("../analysis/controller", () => ({ appendCapturedAnalysis: f.enqueue }));
+vi.mock("../ai-connection", () => ({ prepareAnalysisClient: f.connect }));
+vi.mock("../notifications/service", () => ({ notifyRecommendationChanges: vi.fn() }));
+vi.mock("../analysis/market", async (original) => ({
+  ...(await original<typeof import("../analysis/market")>()),
+  refreshMarket: vi.fn(),
+}));
+vi.mock("../analysis/controller", () => ({
+  startAnalysisForCapture: f.autoStart,
+  appendCapturedAnalysis: f.enqueue,
+}));
 vi.mock("./head-refresh-settings", () => ({
   headRefreshSettings: () => ({ intervalSeconds: 60, random: false }),
 }));
@@ -89,6 +103,7 @@ it.each(["completed", "time_limit"])(
     await second.activity!.completion;
     expect(f.adapter.resumeForRun).toHaveBeenCalledOnce();
     expect(f.adapter.finishRun).toHaveBeenCalledTimes(2);
+    await vi.waitFor(() => expect(f.autoStart).toHaveBeenCalledTimes(2));
   },
 );
 
@@ -113,8 +128,9 @@ it("T14 原生完整采集增加saved时及时通知跟随分析，不因普通�
     publish({ saved: 1, page: 2 });
   });
   const first = await controller.startCrawl();
-  await first.activity!.completion;
+  expect(await first.activity!.completion).toMatchObject({ saved: 1 });
   await vi.waitFor(() => expect(f.enqueue).toHaveBeenCalledOnce());
+  expect(f.autoStart).toHaveBeenCalledOnce();
 });
 
 it("T21 原生通路明确拒绝不支持的并发，不静默覆盖用户配置", async () => {
@@ -123,4 +139,76 @@ it("T21 原生通路明确拒绝不支持的并发，不静默覆盖用户配置
     "只支持并发 1",
   );
   expect(f.crawl).not.toHaveBeenCalled();
+  expect(f.autoStart).not.toHaveBeenCalled();
+});
+
+it("一次采集启动真实分析队列，暂停分析后原生采集继续入库且不会重新派单", async () => {
+  const { controller, store } = await fixture();
+  const analysis =
+    await vi.importActual<typeof import("../analysis/controller")>("../analysis/controller");
+  f.autoStart.mockImplementationOnce(analysis.startAnalysisForCapture);
+  f.enqueue.mockImplementation(analysis.appendCapturedAnalysis);
+  const analyze = vi.fn(
+    (_prompt: string, _schema: unknown, signal: AbortSignal) =>
+      new Promise<never>((_resolve, reject) =>
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true }),
+      ),
+  );
+  f.connect.mockResolvedValueOnce({ model: "test", analyze });
+  let addRole!: (key: string) => void;
+  f.crawl.mockImplementationOnce(async (_source, db: CrawlStore, signal: AbortSignal, publish) => {
+    // Keep the running crawl’s lease when the test releases each simulated detail.
+    addRole = AsyncResource.bind((key: string) => {
+      const record = analysisRecord(key);
+      db.observe(record.listing);
+      db.beginRetry(key);
+      expect(db.save(record.listing, record.detail!)).toBe(true);
+      publish({ saved: db.count() });
+    });
+    await new Promise<void>((resolve) =>
+      signal.addEventListener("abort", () => resolve(), { once: true }),
+    );
+  });
+  const { activity } = await controller.startCrawl();
+  try {
+    await vi.waitFor(() => expect(analysis.captureAnalysisStatus()).toBe("waiting_capture"));
+    expect(controller.isCrawling()).toBe(true);
+    const gate = officialGovernor(store.db);
+    const context = {
+      ...gate.acquireOwner("test-extension"),
+      runId: activity!.lease!.owner,
+      queryId: "test-query",
+      pageId: "list",
+      pageGeneration: 1,
+      browserSessionEpoch: "test-session",
+      stopEpoch: gate.read().stopEpoch,
+      sourceKind: "extension-native-crawl",
+      crawlLease: activity!.lease!,
+    };
+    gate.registerPage(context);
+    gate.registerQuery(context, { accepted: true });
+    store.setProgressContext(context);
+    addRole("first");
+    await vi.waitFor(() => expect(f.enqueue).toHaveBeenCalledOnce());
+    expect(f.enqueue.mock.results[0]).toMatchObject({ type: "return", value: 1 });
+    await vi.waitFor(() => expect(analyze).toHaveBeenCalledOnce(), { timeout: 3000 });
+    expect(analysis.analysisProgress({}).activeRun).toMatchObject({
+      runningCount: 1,
+      legacyPricing: false,
+    });
+    await analysis.pauseAnalysis();
+    addRole("second");
+    await vi.waitFor(() => expect(f.enqueue).toHaveBeenCalledTimes(2));
+    expect(controller.isCrawling()).toBe(true);
+    expect(store.count()).toBe(2);
+    expect(analysis.captureAnalysisStatus()).toBe("paused");
+    expect(f.connect).toHaveBeenCalledOnce();
+    expect(analyze).toHaveBeenCalledOnce();
+  } finally {
+    controller.stopCrawl();
+    await activity!.completion;
+    await analysis.shutdownAnalysis();
+    f.enqueue.mockReset();
+    Reflect.deleteProperty(globalThis, Symbol.for("cbg.analysis-service.v1"));
+  }
 });

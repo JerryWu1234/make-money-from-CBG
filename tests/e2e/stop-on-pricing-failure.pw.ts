@@ -1,20 +1,14 @@
 import { accessState } from "../fixtures/access-state";
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { expect, test } from "@playwright/test";
 import { CrawlStore } from "../../server/crawler/store";
 import { AnalysisStore } from "../../server/analysis/store";
 import { AnalysisRunner } from "../../server/analysis/runner";
 import { createProfile, PROMPT_FILE } from "../../server/analysis/profile";
-import { equipmentPricingPlan } from "../../server/analysis/equipment-pricing";
-import { petInventory } from "../../server/analysis/pet-pricing";
-import { finishPricingSearch } from "../../server/analysis/pricing-progress";
 import { valuationRecord } from "../fixtures/analysis";
 
-// Failure cases: a failed first role starts the next role; ordinary resume bypasses it;
-// refresh loses the stop; explicit retry loses progress/order or cannot reach two quotes.
-// Only market/AI responses are simulated. Runner, storage, controls and rendering are real.
-test("并发1时查价失败立即停队，刷新后显式重试，按顺序完成两个报价", async ({ page }, testInfo) => {
+test("历史查价失败批次只能查看，手动开始使用新裸号批次", async ({ page }) => {
   const crawl = new CrawlStore(":memory:");
   const records = ["stop-first", "stop-second"].map((key) => {
     const record = valuationRecord(key);
@@ -50,33 +44,28 @@ test("并发1时查价失败立即停队，刷新后显式重试，按顺序完�
     return record;
   });
   const store = new AnalysisStore(crawl.db);
-  const profile = createProfile(
+  const previous = createProfile(
     await readFile(PROMPT_FILE, "utf8"),
     { servers: [{ serverId: records[0].listing.serverId, age: "three", rank: 10 }] },
     true,
     true,
   );
-  const searches: string[] = [];
+  const legacyId = store.createRun("codex", "fixture-model", true, previous);
+  crawl.db.prepare("UPDATE analysis_runs SET status='paused' WHERE id=?").run(legacyId);
+  crawl.db
+    .prepare("UPDATE analysis_tasks SET status='waiting_pricing' WHERE run_id=?")
+    .run(legacyId);
+  const profile = createProfile(previous.template, previous.settings, false);
+  const actions: string[] = [];
   let aiCalls = 0;
   const runner = new AnalysisRunner(store, async () => ({
     model: "fixture-model",
-    searchEquipment: async (record) => {
-      searches.push(record.listing.key);
-      if (searches.length === 1) throw new Error("装备详情读取失败（模拟）");
-      return finishPricingSearch(equipmentPricingPlan(record));
-    },
-    searchPets: async (record) =>
-      finishPricingSearch({
-        ...equipmentPricingPlan(record),
-        ...petInventory(record),
-        searchComplete: true,
-      }),
     analyze: async () => {
       aiCalls++;
       return {
         text: JSON.stringify({
           decision: "BUY",
-          reason: "模拟分析：已核验空装备和空宝宝，只汇总裸号规则值。",
+          reason: "模拟分析裸号。",
           extracted_facts: [],
         }),
       };
@@ -94,7 +83,7 @@ test("并发1时查价失败立即停队，刷新后显式重试，按顺序完�
       if (url.pathname.startsWith("/api/")) {
         try {
           let body: unknown;
-          const run = store.overview().run;
+          if (route.request().method() === "POST") actions.push(url.pathname);
           const input = route.request().method() === "POST" ? route.request().postDataJSON() : {};
           switch (url.pathname) {
             case "/api/ai/status":
@@ -132,12 +121,6 @@ test("并发1时查价失败立即停队，刷新后显式重试，按顺序完�
                 ),
               );
               break;
-            case "/api/analysis/resume":
-              body = store.run(await runner.resume(run!.id, false, input.concurrency));
-              break;
-            case "/api/analysis/retry":
-              body = store.run(await runner.resume(run!.id, true, input.concurrency));
-              break;
             case "/api/analysis/detail":
               body = store.detail(url.searchParams.get("taskId")!, profile);
               break;
@@ -172,92 +155,22 @@ test("并发1时查价失败立即停队，刷新后显式重试，按顺序完�
       });
     });
     await page.goto("http://cbg-stop.test/analysis-preview");
-    await page.getByRole("spinbutton", { name: "分析并发数" }).fill("1");
-    await page.getByRole("button", { name: "开始分析已有商品", exact: true }).click();
-    const retry = page.getByRole("button", { name: "重试失败及待补齐的 1 件", exact: true });
-    await expect(retry).toBeVisible();
-    const before = store.overview();
-    expect(before.run).toMatchObject({
-      status: "paused",
-      waitingPricing: 1,
-      queued: 1,
-      completed: 0,
-    });
-    expect(searches).toEqual(["stop-first"]);
-    expect(aiCalls).toBe(0);
-    await page.screenshot({ path: testInfo.outputPath("stopped.png"), fullPage: true });
-    await page.reload();
-    await expect(retry).toBeVisible();
-    const resume = await page.evaluate(async (runId) => {
-      const response = await fetch("/api/analysis/resume", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ runId }),
-      });
-      return { status: response.status, body: await response.json() };
-    }, before.run!.id);
-    expect(resume).toEqual({
-      status: 400,
-      body: { error: "请先重试失败或待补齐的商品，再继续分析" },
-    });
-    expect(searches).toEqual(["stop-first"]);
-    await page.getByRole("spinbutton", { name: "分析并发数" }).fill("1");
-    await retry.click();
-    await expect.poll(() => store.overview().run?.completed).toBe(2);
-    await writeFile(
-      testInfo.outputPath("retry-state.json"),
-      JSON.stringify(
-        {
-          overview: store.overview(),
-          details: store
-            .overview()
-            .records.items.map((item) => (item.taskId ? store.detail(item.taskId) : null)),
-        },
-        null,
-        2,
-      ),
-    );
-    await expect(page.getByLabel("分析页面概览")).toContainText("2 件已有结果");
-    expect(store.overview().run).toMatchObject({
-      status: "running",
-      phase: "waiting_capture",
-      completed: 2,
-      waitingPricing: 0,
-      failed: 0,
-    });
-    expect(searches).toEqual(["stop-first", "stop-first", "stop-second"]);
-    expect(aiCalls).toBe(2);
-    const details = store.overview().results.items.map((item) => store.detail(item.taskId)!);
-    for (const detail of details) {
-      expect(typeof detail.result?.valuation?.model_value).toBe("number");
-      expect(detail.result?.valuation?.estimate_missing_count ?? 0).toBe(0);
+    for (let i = 0; i < 2; i++) {
+      await expect(page.getByText(/旧查价批次仅供查看/)).toBeVisible();
+      await expect(page.getByRole("button", { name: /重试失败|继续分析/ })).toHaveCount(0);
+      if (i === 0) await page.reload();
     }
-    await page
-      .getByRole("button", { name: /查看分析详情/ })
-      .first()
-      .click();
-    await expect(page.getByRole("dialog")).toBeVisible();
-    await page.getByRole("dialog").screenshot({ path: testInfo.outputPath("quote-detail.png") });
-    await page.reload();
-    await expect(page.getByLabel("分析页面概览")).toContainText("2 件已有结果");
+    expect(actions).toEqual([]);
+    await page.getByRole("button", { name: "开始裸号分析", exact: true }).click();
+    await expect.poll(() => store.activeRun()?.completed).toBe(2);
+    expect(actions).toEqual(["/api/analysis/start"]);
     expect(aiCalls).toBe(2);
-    await page.screenshot({ path: testInfo.outputPath("two-quotes.png"), fullPage: true });
-    await writeFile(
-      testInfo.outputPath("stop-retry-proof.json"),
-      JSON.stringify(
-        {
-          state: "passed",
-          simulated: true,
-          before,
-          after: store.overview(),
-          searches,
-          aiCalls,
-          details,
-        },
-        null,
-        2,
-      ),
-    );
+    expect(store.run(legacyId)).toMatchObject({
+      status: "paused",
+      waitingPricing: 2,
+      legacyPricing: true,
+    });
+    expect(store.activeRun()).toMatchObject({ legacyPricing: false });
   } finally {
     await runner.shutdown();
     crawl.db.close();

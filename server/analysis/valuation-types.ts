@@ -3,7 +3,7 @@ import type { Evidence } from "./types";
 export type Decision = "BUY" | "WATCH" | "PASS" | "NEED_INFO" | "OUT_OF_SCOPE";
 export type ValuationSettings = {
   conditions?: import("./conditions").ConditionGroup;
-  /** Homepage master switch. Missing legacy values default to bare-role analysis. */
+  /** Legacy asset pricing flags are retained for historical results only. */
   analyzeEquipment?: boolean;
   pricingScope?: "all" | "equipment";
   /** Explicit operator choice to leave jade assets unpriced in this batch. */

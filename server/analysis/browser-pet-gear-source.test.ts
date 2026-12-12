@@ -22,6 +22,10 @@ const mocks = vi.hoisted(() => ({
   captureBrowserStep: vi.fn(),
 }));
 vi.mock("../browser-evidence", () => ({ captureBrowserStep: mocks.captureBrowserStep }));
+// These offline fixtures supply fake Playwright pages. Never use the live extension adapter.
+vi.mock("../browser-settings", () => ({
+  browserSettings: () => ({ accessAdapter: "playwright" }),
+}));
 vi.mock("../session", () => ({
   getBrowser: mocks.getBrowser,
   createHiddenPage: mocks.createHiddenPage,

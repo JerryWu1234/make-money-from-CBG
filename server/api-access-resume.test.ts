@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   gate: null as AccessGovernor | null,
   isCrawling: vi.fn(),
   isAnalyzing: vi.fn(),
+  runAnalysis: vi.fn(),
   isBrowserWorkflowRunning: vi.fn(),
   startCrawl: vi.fn(),
   openCbg: vi.fn(),
@@ -34,7 +35,12 @@ vi.mock("./crawler/controller", () => ({
   isCrawling: mocks.isCrawling,
   startCrawl: mocks.startCrawl,
 }));
-vi.mock("./analysis/controller", () => ({ isAnalyzing: mocks.isAnalyzing }));
+vi.mock("./analysis/controller", () => ({
+  isAnalyzing: mocks.isAnalyzing,
+  startAnalysis: mocks.runAnalysis,
+  resumeAnalysis: mocks.runAnalysis,
+}));
+vi.mock("./ai-connection", () => ({ aiProvider: () => "codex" }));
 vi.mock("./cbg", () => ({ isBrowserWorkflowRunning: mocks.isBrowserWorkflowRunning }));
 vi.mock("./browser", () => ({ openCbg: mocks.openCbg }));
 vi.mock("./crawler/schedule", () => ({ disableScanSchedule: mocks.disableScanSchedule }));
@@ -139,17 +145,14 @@ it.each(["/api/browser/open", "/api/crawl/start", "/api/crawl/backfill"])(
     else expect(mocks.startCrawl).toHaveBeenCalledWith("manual", undefined, expect.any(Object));
   },
 );
-it.each(["isCrawling", "isAnalyzing", "isBrowserWorkflowRunning"] as const)(
-  "%s运行中不清soft",
-  async (key) => {
-    const paused = mocks.gate!.reportRisk({ reason: "login" });
-    mocks[key].mockReturnValue(true);
-    expect((await call("/api/access/resume", { revision: paused.revision })).body.code).toBe(
-      "inflight_action",
-    );
-    expect(mocks.gate!.read().revision).toBe(paused.revision);
-  },
-);
+it.each(["isCrawling", "isBrowserWorkflowRunning"] as const)("%s运行中不清soft", async (key) => {
+  const paused = mocks.gate!.reportRisk({ reason: "login" });
+  mocks[key].mockReturnValue(true);
+  expect((await call("/api/access/resume", { revision: paused.revision })).body.code).toBe(
+    "inflight_action",
+  );
+  expect(mocks.gate!.read().revision).toBe(paused.revision);
+});
 it("验证码重试只打开固定恢复页，普通登录任务不启动，也不清保护", async () => {
   const paused = mocks.gate!.reportRisk({ reason: "verification" });
   mocks.openRecovery.mockResolvedValue(paused);
@@ -306,9 +309,9 @@ it("Native聚焦期间出现新暂停，旧点击不能恢复或启动", async (
 it("Native忙碌和旧revision均在聚焦前拒绝", async () => {
   mocks.adapter = "extension-native";
   const paused = mocks.gate!.reportRisk({ reason: "login" });
-  mocks.isAnalyzing.mockReturnValue(true);
+  mocks.isBrowserWorkflowRunning.mockReturnValue(true);
   expect((await call("/api/crawl/start")).status).toBe(409);
-  mocks.isAnalyzing.mockReturnValue(false);
+  mocks.isBrowserWorkflowRunning.mockReturnValue(false);
   expect((await call("/api/access/resume", { revision: paused.revision - 1 })).status).toBe(409);
   expect(mocks.focusNative).not.toHaveBeenCalled();
 });
@@ -352,4 +355,51 @@ it("Native硬暂停恢复也透传聚焦凭据，供恢复内部跨await核验",
   mocks.recover.mockResolvedValue(state);
   await call("/api/crawl/start");
   expect(mocks.recover).toHaveBeenCalledWith(state.revision, ["http_403"], { id: "focus" });
+});
+
+it.each(["/api/crawl/start", "/api/crawl/backfill"])(
+  "等待资料或分析中也可启动 %s",
+  async (route) => {
+    mocks.adapter = "extension-native";
+    mocks.nativeStatus.mockReturnValue({ connected: true, pageId: "page", stopped: false });
+    mocks.isAnalyzing.mockReturnValue(true);
+    expect((await call(route)).status).toBe(200);
+    expect(mocks.focusNative).toHaveBeenCalledOnce();
+    expect(mocks.startCrawl).toHaveBeenCalledOnce();
+  },
+);
+it.each(["start", "resume", "retry"])(
+  "分析 %s 请求尚未完成时，原生采集可同时启动",
+  async (action) => {
+    mocks.adapter = "extension-native";
+    const { browserControl } = await import("./browser-settings");
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    mocks.runAnalysis.mockReturnValueOnce(hold.then(() => ({ id: "test" })));
+    const request = call("/api/analysis/" + action, { provider: "codex", runId: "test" });
+    try {
+      await vi.waitFor(() => expect(mocks.runAnalysis).toHaveBeenCalledOnce());
+      expect(browserControl.analysisPending).toBe(1);
+      expect(browserControl.pending).toBe(0);
+      expect((await call("/api/crawl/start")).status).toBe(200);
+      expect(mocks.startCrawl).toHaveBeenCalledOnce();
+    } finally {
+      release();
+      await request;
+    }
+    expect(browserControl.analysisPending).toBe(0);
+  },
+);
+it("分析期间可手动恢复官网，但仍要核对页面且不能越过验证", async () => {
+  mocks.adapter = "extension-native";
+  mocks.isAnalyzing.mockReturnValue(true);
+  const paused = mocks.gate!.reportRisk({ reason: "login" });
+  expect((await call("/api/access/resume", { revision: paused.revision })).status).toBe(200);
+  expect(mocks.prepareNative).toHaveBeenCalledOnce();
+  const blocked = mocks.gate!.reportRisk({ reason: "verification" });
+  expect((await call("/api/access/resume", { revision: blocked.revision })).status).toBe(409);
+  expect(mocks.gate!.read().state).toBe("needs_action");
+  expect(mocks.startCrawl).not.toHaveBeenCalled();
 });

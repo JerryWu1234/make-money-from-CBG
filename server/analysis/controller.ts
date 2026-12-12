@@ -12,7 +12,7 @@ import { crawlDatabase, crawlStatus } from "../crawler/controller";
 import { AnalysisRunner } from "./runner";
 import { AnalysisStore } from "./store";
 import { EXPIRED_MARKET_NOTICE, refreshMarket, marketServers } from "./market";
-import { createProfile, loadProfile, saveProfile, PROMPT_FILE } from "./profile";
+import { loadProfile, saveProfile, PROMPT_FILE } from "./profile";
 import { validateSampleSelection } from "./sample-selection";
 import { reconcileCapturedEquipmentCategories } from "./equipment-category-evidence";
 import { analysisConcurrency, DEFAULT_ANALYSIS_CONCURRENCY } from "./types";
@@ -25,13 +25,21 @@ import { notifyRecommendationChanges } from "../notifications/service";
 type AnalysisService = {
   store: AnalysisStore;
   runner: AnalysisRunner;
+  preparing?: AbortController;
+  lastRunId?: string;
+  autoStartFailed?: boolean;
 };
 const serviceKey = Symbol.for("cbg.analysis-service.v1");
 const runtime = globalThis as typeof globalThis & { [serviceKey]?: AnalysisService };
 function service() {
   let analysis = runtime[serviceKey];
   // A page or Vite module reload must keep the in-flight queue and its abort controller.
-  if (!analysis || (!(analysis.store instanceof AnalysisStore) && !analysis.runner.isRunning())) {
+  if (
+    !analysis ||
+    (!(analysis.store instanceof AnalysisStore) &&
+      !analysis.preparing &&
+      !analysis.runner.isRunning())
+  ) {
     const store = new AnalysisStore(crawlDatabase());
     onRecommendationChange(store.db, notifyRecommendationChanges);
     analysis = runtime[serviceKey] = {
@@ -44,9 +52,58 @@ function service() {
 export function appendCapturedAnalysis() {
   return runtime[serviceKey]?.runner.appendCaptured() || 0;
 }
+export function captureAnalysisStatus() {
+  const analysis = runtime[serviceKey];
+  if (analysis?.preparing) return "starting";
+  if (analysis?.autoStartFailed) return "failed";
+  if (!analysis?.lastRunId) return undefined;
+  return analysis.store.captureStatus(analysis.lastRunId);
+}
+
+export async function startAnalysisForCapture() {
+  const analysis = service();
+  if (analysis.preparing || analysis.runner.isRunning()) return;
+  try {
+    const settings = analysis.store.lastContinuousSettings();
+    // A regular run uses today's profile and reuses unchanged results. Never replay a sample or force a rerun.
+    await startAnalysis(
+      settings?.provider ?? "codex",
+      false,
+      false,
+      settings?.model,
+      1,
+      undefined,
+      settings?.concurrency,
+    );
+  } catch (error) {
+    if (error instanceof Error && error.name === "AbortError") return;
+    analysis.autoStartFailed = true;
+    throw error;
+  }
+}
+
+async function prepareRun(
+  analysis: AnalysisService,
+  start: (signal: AbortSignal) => Promise<string>,
+) {
+  if (analysis.preparing) throw new Error("分析正在启动，请稍候");
+  const control = new AbortController();
+  analysis.preparing = control;
+  analysis.autoStartFailed = false;
+  try {
+    const id = await start(control.signal);
+    analysis.lastRunId = id;
+    return analysis.store.run(id);
+  } finally {
+    analysis.preparing = undefined;
+  }
+}
+
 function overviewStatus(profile: ReturnType<typeof loadProfile>) {
   const capture = crawlStatus();
   return {
+    preparing: !!runtime[serviceKey]?.preparing,
+    autoStartFailed: !!runtime[serviceKey]?.autoStartFailed,
     ...(capture
       ? {
           captureActivity: {
@@ -60,6 +117,7 @@ function overviewStatus(profile: ReturnType<typeof loadProfile>) {
       : {}),
     profile: {
       hash: profile.hash,
+      configurationHash: profile.configurationHash,
       version: profile.version,
       promptHash: profile.promptHash,
       calculationCompatible: profile.calculationCompatible,
@@ -202,62 +260,45 @@ export async function startAnalysis(
   model?: string,
   sampleSize = 1,
   productKeys?: string[],
-  equipmentOnly = false,
   concurrency = DEFAULT_ANALYSIS_CONCURRENCY,
 ) {
   assertServiceOpen();
   analysisConcurrency(concurrency);
   validateSampleSelection(sample, sampleSize, productKeys);
   const analysis = service();
-  if (sample && !analysis.runner.isRunning()) {
-    const keys =
-      productKeys ||
-      analysis.store.db
-        .prepare(
-          "SELECT key FROM listings WHERE status='complete' AND detail_json IS NOT NULL ORDER BY key ASC LIMIT ?",
-        )
-        .all(sampleSize)
-        .map((row) => String(row.key));
-    if (keys.length) reconcileCapturedEquipmentCategories(analysis.store.db, keys);
-  }
-  try {
-    await refreshMarket(service().store.db);
-  } catch {
-    /* 缺失行情仍可分析，结果明确列出缺项。 */
-  }
-  assertServiceOpen();
-  const currentProfile = loadProfile(analysis.store.db);
-  const profile = equipmentOnly
-    ? {
-        ...createProfile(currentProfile.template, currentProfile.settings, true, false),
-        marketSources: currentProfile.marketSources,
-        ...(currentProfile.ascendedSchoolFormulaConfirmations
-          ? {
-              ascendedSchoolFormulaConfirmations: currentProfile.ascendedSchoolFormulaConfirmations,
-            }
-          : {}),
-      }
-    : currentProfile;
-  assertServiceOpen();
-  const id = await service().runner.start(
-    provider,
-    force || sample,
-    profile,
-    sample,
-    model,
-    sampleSize,
-    productKeys,
-    concurrency,
-  );
-  if (equipmentOnly) {
-    const frozen = service()
-      .store.db.prepare("SELECT profile_json FROM analysis_runs WHERE id=?")
-      .get(id);
-    const saved = frozen?.profile_json ? JSON.parse(String(frozen.profile_json)) : null;
-    if (!saved?.equipmentSearch || saved.petSearch !== false || saved.petGearSearch !== false)
-      throw new Error("当前运行批次不是只查装备，请先暂停，再按本次范围开始新分析");
-  }
-  return service().store.run(id);
+  return prepareRun(analysis, async (signal) => {
+    if (sample && !analysis.runner.isRunning()) {
+      const keys =
+        productKeys ||
+        analysis.store.db
+          .prepare(
+            "SELECT key FROM listings WHERE status='complete' AND detail_json IS NOT NULL ORDER BY key ASC LIMIT ?",
+          )
+          .all(sampleSize)
+          .map((row) => String(row.key));
+      if (keys.length) reconcileCapturedEquipmentCategories(analysis.store.db, keys);
+    }
+    try {
+      await refreshMarket(analysis.store.db);
+    } catch {
+      /* 缺失行情仍可分析，结果明确列出缺项。 */
+    }
+    assertServiceOpen();
+    signal.throwIfAborted();
+    const profile = loadProfile(analysis.store.db);
+    assertServiceOpen();
+    return analysis.runner.start(
+      provider,
+      force || sample,
+      profile,
+      sample,
+      model,
+      sampleSize,
+      productKeys,
+      concurrency,
+      signal,
+    );
+  });
 }
 export async function resumeAnalysis(id: string, retry = false, concurrency?: number) {
   assertServiceOpen();
@@ -265,24 +306,27 @@ export async function resumeAnalysis(id: string, retry = false, concurrency?: nu
   const analysis = service();
   const run = analysis.store.run(id);
   if (!run) throw new Error("分析批次不存在");
+  if (run.legacyPricing) throw new Error("旧查价批次仅供查看，请开始新的裸号分析。");
   if (run.marketExpired) throw new Error(EXPIRED_MARKET_NOTICE);
-  if (!analysis.runner.isRunning()) {
-    const row = analysis.store.db.prepare("SELECT id FROM analysis_runs WHERE id=?").get(id);
-    if (!row) throw new Error("分析批次不存在");
-    const keys = analysis.store.db
-      .prepare(
-        "SELECT listing_key FROM analysis_tasks WHERE run_id=? AND status IN ('queued','waiting_pricing','failed')",
-      )
-      .all(id)
-      .map((task) => String(task.listing_key));
-    if (keys.length) reconcileCapturedEquipmentCategories(analysis.store.db, keys);
-    analysis.store.refreshPendingCaptures(id);
-  }
-  assertServiceOpen();
-  await service().runner.resume(id, retry, concurrency);
-  return service().store.run(id);
+  return prepareRun(analysis, async (signal) => {
+    if (!analysis.runner.isRunning()) {
+      const row = analysis.store.db.prepare("SELECT id FROM analysis_runs WHERE id=?").get(id);
+      if (!row) throw new Error("分析批次不存在");
+      const keys = analysis.store.db
+        .prepare(
+          "SELECT listing_key FROM analysis_tasks WHERE run_id=? AND status IN ('queued','waiting_pricing','failed')",
+        )
+        .all(id)
+        .map((task) => String(task.listing_key));
+      if (keys.length) reconcileCapturedEquipmentCategories(analysis.store.db, keys);
+      analysis.store.refreshPendingCaptures(id);
+    }
+    assertServiceOpen();
+    return analysis.runner.resume(id, retry, concurrency, signal);
+  });
 }
 export async function pauseAnalysis(id?: string) {
+  if (!id) service().preparing?.abort();
   await service().runner.pause(id);
   return id ? service().store.run(id) : service().store.activeRun();
 }
@@ -298,9 +342,11 @@ export function markRecommendationViewed(key: unknown) {
   return service().store.markRecommendationViewed(key);
 }
 export function isAnalyzing() {
-  return service().runner.isRunning();
+  const analysis = service();
+  return !!analysis.preparing || analysis.runner.isRunning();
 }
 export async function shutdownAnalysis() {
+  runtime[serviceKey]?.preparing?.abort();
   if (runtime[serviceKey]) await runtime[serviceKey].runner.shutdown();
   await shutdownOverviewWorkers();
 }

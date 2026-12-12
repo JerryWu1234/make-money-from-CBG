@@ -47,7 +47,7 @@ function fullRecord() {
   return record;
 }
 
-it("默认关闭且持久化；开启改变新任务指纹，不改已创建任务", () => {
+it("旧库和旧设置请求都不能恢复官网查价，已创建任务不变", () => {
   const crawl = new CrawlStore(":memory:");
   const folder = mkdtempSync(join(tmpdir(), "cbg-toggle-"));
   const file = join(folder, "prompt.md");
@@ -65,6 +65,15 @@ it("默认关闭且持久化；开启改变新任务指纹，不改已创建任�
     expect(crawl.save(record.listing, record.detail!)).toBe(true);
     const store = new AnalysisStore(crawl.db);
     const runId = store.createRun("codex", "test", true, before, true);
+    crawl.db.prepare("INSERT INTO analysis_settings VALUES(1,?)").run(
+      JSON.stringify({
+        ...before.settings,
+        settingsVersion: 2,
+        analyzeEquipment: true,
+        pricingScope: "equipment",
+      }),
+    );
+    expect(loadProfile(crawl.db, file).hash).toBe(before.hash);
     saveProfile(
       crawl.db,
       {
@@ -74,15 +83,22 @@ it("默认关闭且持久化；开启改变新任务指纹，不改已创建任�
       },
       file,
     );
-    const enabled = loadProfile(crawl.db, file);
-    expect(enabled).toMatchObject({ equipmentSearch: true, petSearch: true });
-    expect(enabled.hash).not.toBe(before.hash);
+    const saved = loadProfile(crawl.db, file);
+    expect(saved).toMatchObject({ equipmentSearch: false, petSearch: false, petGearSearch: false });
+    expect(saved.hash).toBe(before.hash);
+    expect(
+      JSON.parse(
+        String(
+          crawl.db.prepare("SELECT settings_json FROM analysis_settings").get()!.settings_json,
+        ),
+      ).analyzeEquipment,
+    ).toBe(false);
     expect(
       store.detail(
         store.db.prepare("SELECT id FROM analysis_tasks WHERE run_id=?").get(runId)!.id as string,
       )?.profile?.equipmentSearch,
     ).toBe(false);
-    expect(store.createRun("codex", "test", true, enabled, true)).toBeTruthy();
+    expect(store.createRun("codex", "test", true, saved, true)).toBeTruthy();
   } finally {
     crawl.close();
     rmSync(folder, { recursive: true, force: true });
