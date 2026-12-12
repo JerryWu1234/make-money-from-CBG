@@ -30,6 +30,7 @@ const getRoutes = new Set([
   "/api/logs/export",
   "/api/logs/storage",
   "/api/runtime/settings",
+  "/api/notifications/email",
   "/api/ai/status",
   "/api/ai/models",
   "/api/ai/login/status",
@@ -56,6 +57,9 @@ const postRoutes = new Set([
   "/api/crawl/clear",
   "/api/logs/clear",
   "/api/runtime/settings/save",
+  "/api/notifications/email/save",
+  "/api/notifications/email/test",
+  "/api/notifications/email/clear",
   "/api/scan/configure",
   "/api/scan/enable",
   "/api/scan/disable",
@@ -296,6 +300,46 @@ async function handleApi(req: IncomingMessage, res: ServerResponse, next: () => 
     ) {
       res.statusCode = 403;
       res.end(JSON.stringify({ error: "禁止跨域请求" }));
+      return;
+    }
+    if (pathname.startsWith("/api/notifications/email")) {
+      if (
+        !/^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/.test(req.headers.host || "") ||
+        (req.method === "POST" &&
+          (req.headers.origin !== expectedOrigin ||
+            req.headers["content-type"]?.split(";")[0].trim() !== "application/json"))
+      ) {
+        res.statusCode = 403;
+        res.end(JSON.stringify({ error: "请在本机商品分析页面设置邮件通知" }));
+        return;
+      }
+      const { EmailError } = await import("./notifications/settings");
+      try {
+        const { emailNotifications } = await import("./notifications/service");
+        const email = emailNotifications();
+        let result;
+        if (req.method === "GET") result = await email.status();
+        else {
+          const action = pathname.endsWith("/test")
+            ? "test"
+            : pathname.endsWith("/clear")
+              ? "clear"
+              : "save";
+          const input = await verifyRequestBody(req).catch(() => {
+            throw new EmailError("邮件设置格式无效");
+          });
+          result = await email.update(action, input as Record<string, unknown>);
+        }
+        if (!res.destroyed) res.end(JSON.stringify(result));
+      } catch (error) {
+        // Do not pass mail credentials or provider errors to diagnostic exports.
+        res.statusCode = error instanceof EmailError ? error.status : 500;
+        res.end(
+          JSON.stringify({
+            error: error instanceof EmailError ? error.message : "邮件服务暂不可用",
+          }),
+        );
+      }
       return;
     }
     if (pathname === "/api/logs/export") {

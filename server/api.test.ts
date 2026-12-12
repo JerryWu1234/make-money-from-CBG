@@ -38,6 +38,11 @@ vi.mock("./official-access", () => ({
 vi.mock("./crawler/controller", () => mocks);
 vi.mock("./crawler/schedule", () => mocks);
 vi.mock("./browser", () => mocks);
+// Keep this mocked API suite independent of the user's running native extension.
+vi.mock("./browser-settings", async (original) => ({
+  ...(await original<typeof import("./browser-settings")>()),
+  browserSettings: () => ({ mode: "dedicated", accessAdapter: "playwright" }),
+}));
 vi.mock("./analysis/controller", () => ({
   ...mocks,
   analysisOverviewAsync: mocks.analysisOverview,
@@ -136,13 +141,16 @@ it("分析状态接口等待异步汇总结果，不提前返回空Promise对象
   expect(JSON.parse(res.end.mock.calls[0][0])).toMatchObject({ records: { total: 707 } });
 });
 
-it("记录页明确跳过推荐榜，默认请求仍保留推荐计算", async () => {
+it("记录页明确跳过推荐榜，默认保留推荐计算，网页不能套用邮件去重条件", async () => {
   const api = await import("./api");
   for (const includeRanking of ["false", "true"]) {
-    const req = request(`/api/analysis/status?includeRanking=${includeRanking}`);
+    const req = request(
+      `/api/analysis/status?includeRanking=${includeRanking}&unsentFor=recipient`,
+    );
     req.method = "GET";
     await api.apiMiddleware(req, response(), vi.fn());
     const options = mocks.analysisOverview.mock.lastCall![0];
+    expect(options).not.toHaveProperty("unsentFor");
     if (includeRanking === "false") expect(options).toMatchObject({ includeRanking: false });
     else expect(options).not.toHaveProperty("includeRanking");
   }

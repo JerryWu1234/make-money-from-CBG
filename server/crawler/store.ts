@@ -827,6 +827,7 @@ export class CrawlStore {
         throw new Error("采集任务仍持有锁，请先暂停再清空数据");
       for (const table of [
         "recommendation_views",
+        "recommendation_email_sent",
         "analysis_school_formula_confirmations",
         "analysis_attempts",
         "analysis_tasks",

@@ -1870,3 +1870,94 @@ body:has(.analysis-page) #root {
 .analysis-condition-evidence dd {
   margin: 2px 0 0;
 }
+
+.analysis-result-dialog.email-dialog {
+  inset: 0;
+  width: min(560px, calc(100vw - 24px));
+  height: fit-content;
+  max-height: calc(100dvh - 32px);
+  margin: auto;
+  border-radius: 14px;
+  box-shadow: 0 18px 64px rgb(23 40 63 / 16%);
+}
+.email-dialog fieldset {
+  min-width: 0;
+  border: 0;
+}
+.email-rule,
+.email-activity {
+  margin-top: 16px;
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: var(--surface-muted);
+}
+.email-rule label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+}
+.email-rule input {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent-color);
+}
+.email-rule p {
+  margin-top: 4px;
+}
+.email-wide {
+  grid-column: 1 / -1;
+}
+.email-dialog .analysis-settings-grid p {
+  margin-top: -10px;
+  font-size: 13px;
+}
+.email-dialog a {
+  color: var(--accent-color);
+  white-space: nowrap;
+}
+.email-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
+  margin-top: 22px;
+}
+.email-dialog .analysis-button {
+  font-size: 14px;
+  font-weight: 600;
+}
+.email-dialog .analysis-button-quiet {
+  margin-right: auto;
+  color: var(--error-text);
+}
+.email-dialog [role="alert"],
+.email-dialog .email-success {
+  margin-top: 12px;
+  color: var(--error-text);
+}
+.email-dialog .email-success {
+  color: var(--success-text);
+}
+@media (max-width: 540px) {
+  .analysis-result-dialog.email-dialog {
+    padding: 16px;
+  }
+  .email-dialog .analysis-settings-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+    margin: 12px 0;
+  }
+  .email-rule,
+  .email-activity {
+    padding: 10px 12px;
+    margin-top: 12px;
+  }
+  .email-actions {
+    margin-top: 14px;
+  }
+  .email-actions .analysis-button-quiet {
+    order: 1;
+    width: 100%;
+  }
+}

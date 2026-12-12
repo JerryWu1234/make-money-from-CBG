@@ -6,6 +6,7 @@ import { isAbsolute, relative, resolve, sep } from "node:path";
 import { apiMiddleware } from "./server/api";
 import { codexHomeDirectory } from "./server/ai/codex-home";
 import { initializeScanSchedule } from "./server/crawler/schedule";
+import { initializeEmailNotifications } from "./server/notifications/service";
 import { createLocalServiceShutdown } from "./server/shutdown";
 import { resetServiceLifecycle } from "./server/service-lifecycle";
 import { resetBrowserSessionLifecycle } from "./server/session";
@@ -97,6 +98,7 @@ export default defineConfig({
             resetServiceLifecycle();
             resetBrowserSessionLifecycle();
             initializeScanSchedule();
+            initializeEmailNotifications();
             listened = true;
           };
           if (listened) ready();
