@@ -25,7 +25,7 @@ export class AnalysisRateLimit {
       const delay = this.state.retryAt - Date.now();
       if (delay > MAX_AUTOMATIC_WAIT_MS || (this.state.rounds >= MAX_LIMIT_ROUNDS && delay > 0))
         this.stopped = new Error(
-          "AI 服务限流（HTTP 429）仍在冷却，暂不发送请求；请等冷却结束后再继续，已完成结果和队列保留。",
+          "AI 服务限流仍在冷却，暂不发送请求；请等冷却结束后再继续，已完成结果和队列保留。",
         );
       // A new gate is created only by an explicit start/resume. An exhausted cycle
       // may restart after its cooldown; pausing a partial cycle never resets it.
@@ -99,7 +99,9 @@ export class AnalysisRateLimit {
           diagnostics.record("analysis.rate_limited", { rounds, delayMs: delay, error });
           if (rounds >= MAX_LIMIT_ROUNDS || delay > MAX_AUTOMATIC_WAIT_MS)
             this.stopped = new Error(
-              "AI 服务持续限流（HTTP 429），冷却重试仍未恢复或等待时间过长；已保留结果和队列，请稍后继续并检查账号用量。",
+              issue.capacity
+                ? "AI 服务持续限流（所选模型暂时满载），已保留结果和队列，请稍后继续。"
+                : "AI 服务持续限流（HTTP 429），冷却重试仍未恢复或等待时间过长；已保留结果和队列，请稍后继续并检查账号用量。",
               { cause: error },
             );
         } else if (this.state && issue.retryAfterMs) {
@@ -113,7 +115,7 @@ export class AnalysisRateLimit {
           }
           if (issue.retryAfterMs > MAX_AUTOMATIC_WAIT_MS)
             this.stopped = new Error(
-              "AI 服务限流（HTTP 429）要求较长冷却，已暂停自动重试；请等冷却结束后再继续。",
+              "AI 服务限流要求较长冷却，已暂停自动重试；请等冷却结束后再继续。",
               { cause: error },
             );
         }

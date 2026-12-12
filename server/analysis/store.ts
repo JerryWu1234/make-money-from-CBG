@@ -71,7 +71,7 @@ const nullable = (value: SQLOutputValue | undefined) => (value == null ? null : 
 const checkpointKey = (provider: string, model: string, profile: string | null) =>
   textHash(
     JSON.stringify([
-      "analysis-checkpoint-v2",
+      "analysis-checkpoint-v4",
       DIRECT_CONDITION_VERSION,
       RULE_VERSION,
       provider,

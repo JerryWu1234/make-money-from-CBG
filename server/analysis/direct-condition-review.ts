@@ -147,8 +147,10 @@ export function directConditionPrompt(
     "用户已确认口径：‘角色修为／人物修为／人物修炼合计’是攻击修炼、法术修炼、防御修炼、抗法修炼四项当前等级之和，不含猎术和宠修；12/20取12，0/25取0，不取斜杠后的上限。‘总宝石数量’是人物装备锻炼等级（宝石段数）合计，不是装备件数，不含灵饰精炼等级／星辉石，不含宝宝装备。人物装备包括穿戴、背包及已采集仓库中明确属于人物装备的项目，不能只取六个穿戴槽。结合类别、装备角色／装备对象及官方描述识别；category缺失不等于不存在，不能仅因没有category漏掉已有明确人物装备证据的项目，也不能凭名称猜类型。",
     "凡条件要求合计或总数，有逐项明细时必须列出各组成项并重新求和，不直接使用listing.summary中的已有合计。人物修炼四项明细完整时分别引用攻击、法术、防御、抗法四项当前等级，包含明确的0，使用sum；不要以摘要xiulian或斜杠后的上限代替四项明细。",
     "库存countSummary按不同实物路径统计四类件数，total非null时是完整四类合计，knownTotal仅为已确认下界。先核对各类件数，再逐项引用真实path；同名、同型号、同属性不代表同一件，不得按名称合并穿戴与背包的不同条目；只有明确相同的真实唯一物品ID才可合并。countSummary不是原始采集节点，不可作为引用path。用户明确要求不同名称或其他筛选时，才按该条要求筛选，不把完整合计替代自定义范围。",
+    "召唤兽/孩子页顶层items是详情预览，可能展示拆卖召唤兽或重复展示当前选中宠物的装备，即使pets为空也可能有内容。装备数量中仅按pets逐只统计穿戴装备，散件取道具/法宝页，不计预览items及孩子子页的装备。计件请逐个引用实物的/name，numericValue填null，count.inputs只列这些名称的索引。",
     "countSummary.genericEquipment及genericEquipmentPaths是通过官方装备条件和实例详情确认属于装备、但子类待核实的项目。它们可各计1加入四类合计，但不能擅自归入某个具体子类；按各项真实path引用，不重复计数。",
     "用户最新确认：人物装备详情已完整读取且没有宝石／锻炼等级信息时，按未镶嵌、0段计入合计。程序库存gemLevel=0且附完整详情gemEvidence时，observations可引用该原文，label注明‘未镶嵌宝石（按0段）’，numericValue填0，参与sum。原文没有数字0时也不要伪造quote，程序会核对无宝石证据。灵饰和宝宝装备不属于人物宝石统计范围，直接从本项observations及sum.inputs排除，不要以0段占位。只有物品名称、详情未读完整、有宝石标签但数值未读取、原文数值冲突时仍为未知，不能补零。类别未确认但完整详情已确认无宝石的项目贡献0，不影响宝石合计。",
+    "总宝石数量有完整明细时，按库存equipment逐件核对，每件恰好一次。0段的原文也必须列入observations并选入sum.inputs，不能仅在说明中提及。",
     "其他非负数量或段数求和遇到真正缺少数值的组成项时，不能把该项当作0，也不能把已知部分写成准确总数。只有已知合计已足以确定用户比较结论时，才可返回确定布尔值，此时calculation和comparison均为null，reason明确写‘已知至少X，另Y项缺少数值’，并引用已知数值及缺数值项目的原文。若已知下界不能确定结论，返回matched=null并列明缺项。此下界规则只用于非负数量／段数，不用于可能为负的属性。",
     "下界说明必须同时将calculation和comparison设为null，不能只提供其中一个，也不能把部分计数写进calculation冒充准确总数。需要修正上次错误时，完整重返所有条件结果；保留真实引用，不为了通过校验编造缺项。",
     "每条结果必须包含原id和sourceText（与输入原文完全一致）、matched、简短事实说明reason、observations、calculation、comparison。observations每项为{label,path,quote,numericValue}。下方证据清单是{原始JSON路径:原始值}映射；path必须逐字复制映射的键，不自行拼接、改前缀或重编号。详情的路径是/detail/tabs/...，绝不是/listing/tabs/...或/tabs/...；例如/detail/tabs/0/tables/0/0/1。价格仅可引用已有的/prices/asking和/prices/bare。quote逐字引用对应值中的字符串，或该值的JSON文本片段；不要引用清单条目的/path或/value作为原始资料路径。numericValue只可取quote中实际出现的数值，非数值证据填null。价格为null时无法判断涉及它的条件。不要引用估算后的模型金额来证明采集事实。",
@@ -240,7 +242,7 @@ function compare(value: number, { operator, target }: DirectComparison) {
 }
 
 /** Bind a lone terminal numeric comparison, without interpreting fields or compound text. */
-function literalComparison(sourceText: string): DirectComparison | null {
+function literalComparison(sourceText: string): (DirectComparison & { subject: string }) | null {
   if (/[%％]|百分/.test(sourceText) || numericTokens(sourceText).length !== 1) return null;
   const match = sourceText.match(
     /(大于或等于|小于或等于|大于等于|小于等于|不大于|不小于|不低于|不高于|不超过|不等于|至少|至多|高于|低于|超过|等于|大于|小于|>=|<=|==|!=|≥|≤|≠|>|<|=)\s*([+-]?\d+(?:\.\d+)?)\s*(?:级|段|件|只|元)?[。.!！]?$/,
@@ -277,7 +279,11 @@ function literalComparison(sourceText: string): DirectComparison | null {
     "!=": "ne",
     "≠": "ne",
   };
-  return { operator: operator[match[1]], target: Number(match[2]) };
+  return {
+    operator: operator[match[1]],
+    target: Number(match[2]),
+    subject: sourceText.slice(0, match.index).trim(),
+  };
 }
 
 function sufficientIncompleteLowerBound(
@@ -333,6 +339,35 @@ function sufficientIncompleteLowerBound(
         !close(lowerBound, expected.target);
 }
 
+function verifyGemBreakdown(
+  inventory: ReturnType<typeof conditionSourceInventory>,
+  selected: DirectObservation[],
+  result: number,
+) {
+  if (inventory.gemSummary.total === null) return;
+  const used = new Set<string>();
+  // A proven zero on an unclassified item is harmless but cannot replace a character item.
+  const sources = [
+    ...inventory.equipment,
+    ...inventory.unclassified.filter((i) => i.gemLevel === 0),
+  ];
+  for (const entry of selected) {
+    const source = sources.find(
+      (item) => entry.path.startsWith(item.path + "/") && entry.numericValue === item.gemLevel,
+    );
+    if (!source || used.has(source.path))
+      throw new Error(`宝石段数引用重复或与人物装备明细不符，请核对${entry.path}`);
+    used.add(source.path);
+  }
+  const missing = inventory.equipment
+    .filter((item) => !used.has(item.path))
+    .map((item) => `${item.name}（${item.path}，${item.gemLevel}段）`);
+  if (missing.length)
+    throw new Error(`宝石合计遗漏${missing.join("、")}，请逐件引用原文，含0段在内均加入sum.inputs`);
+  if (result !== inventory.gemSummary.total)
+    throw new Error("宝石合计与完整人物装备明细不符，请逐件相加");
+}
+
 function validatedLeaf(
   raw: unknown,
   node: Condition,
@@ -364,7 +399,7 @@ function validatedLeaf(
     const value = sourceValue(record, prices, path);
     const actual = typeof value === "string" ? value : JSON.stringify(value);
     if (typeof actual !== "string" || !actual.includes(quote))
-      throw new Error("条件观察值引用与原始资料不一致");
+      throw new Error(`条件观察值引用与原始资料不一致，请核对索引${index}对应的原文路径${path}`);
     const itemNamePath = /^\/detail\/tabs\/(\d+)\/items\/(\d+)\/name$/.exec(path);
     if (
       itemNamePath &&
@@ -464,6 +499,18 @@ function validatedLeaf(
     const selected = inputs.map((index) => observations[index]);
     let result: number;
     if (operation === "count") {
+      if (
+        expectedComparison?.subject === "装备数量" &&
+        selected.some(({ path }) => {
+          const tab = /^\/detail\/tabs\/(\d+)\/items\//.exec(path);
+          return (
+            tab && /^召唤兽\/孩子(?:\s*\/|$)/.test(record.detail?.tabs[Number(tab[1])]?.name || "")
+          );
+        })
+      )
+        throw new Error(
+          "召唤兽/孩子页顶层items是预览，孩子子页也不计入装备数量。请按库存清单逐件引用，穿戴的宝宝装备取pets下的equipment，随身散件取道具/法宝页",
+        );
       const omitted = observations.findIndex(
         (entry, index) =>
           /^\/detail\/tabs\/\d+\/(?:items\/\d+|pets\/\d+(?:\/equipment\/\d+)?)\/name$/.test(
@@ -474,10 +521,19 @@ function validatedLeaf(
           ) &&
           !inputs.includes(index),
       );
-      if (omitted >= 0)
+      if (omitted >= 0) {
+        const summary =
+          expectedComparison?.subject === "装备数量"
+            ? conditionSourceInventory(record).countSummary
+            : undefined;
+        const hint =
+          summary && summary.total !== null
+            ? `本件完整库存为人物装备${summary.equipment}件、灵饰${summary.jewelry}件、宝宝装备${summary.petEquipment}件、召唤兽${summary.pets}只、未细分装备${summary.genericEquipment}件，共${summary.total}件。请按原始路径逐件核实。`
+            : "";
         throw new Error(
-          `计数遗漏已列出的物品观察值索引${omitted}：${observations[omitted].label}（${observations[omitted].path}）。请补入inputs；若确为排除证据或背景，请明确标注排除项或上下文并说明原因`,
+          `计数遗漏已列出的物品观察值索引${omitted}：${observations[omitted].label}（${observations[omitted].path}）。${hint}请补入inputs。若确为排除证据或背景，请明确标注排除项或上下文并说明原因`,
         );
+      }
       result = new Set(selected.map((entry) => entry.path)).size;
     } else {
       if (selected.some((entry) => entry.numericValue === null))
@@ -501,6 +557,8 @@ function validatedLeaf(
       throw new Error(
         `条件计算结果与观察值不一致：${operation}按所选观察值应为${result}，模型返回${String(calc.result)}`,
       );
+    if (expectedComparison?.subject === "总宝石数量")
+      verifyGemBreakdown(zeroGemInventory ?? conditionSourceInventory(record), selected, result);
     calculation = { operation, inputs: [...inputs], result };
     const cmp = object(item.comparison, "条件比较");
     onlyKeys(cmp, ["operator", "target"], "条件比较");
@@ -636,6 +694,35 @@ function validatedDirectResults(
   return finish(tree, record, prices, results);
 }
 
+/** Recheck the complete physical inventory before carrying a price-independent proof across a revaluation. */
+function verifiedInventoryComparison(
+  result: ConditionResult,
+  inventory: ReturnType<typeof conditionSourceInventory>,
+) {
+  const subject = literalComparison(result.sourceText || "")?.subject;
+  const { calculation, observations } = result;
+  if (!calculation || !observations || observations.some((o) => !o.path.startsWith("/detail/")))
+    return false;
+  const selected = calculation.inputs.map((i) => observations[i]);
+  if (subject === "装备数量") {
+    if (calculation.operation !== "count" || inventory.countSummary.total !== calculation.result)
+      return false;
+    const roots = [
+      ...inventory.equipment,
+      ...inventory.jewelry,
+      ...inventory.petEquipment,
+      ...inventory.pets,
+    ]
+      .map((item) => item.path)
+      .concat(inventory.countSummary.genericEquipmentPaths);
+    const paths = new Set(selected.map((item) => item.path));
+    return selected.length === roots.length && roots.every((root) => paths.has(root + "/name"));
+  }
+  if (subject !== "总宝石数量" || inventory.gemSummary.total !== calculation.result) return false;
+  // validatedLeaf has already matched each gem source to a distinct physical item.
+  return calculation.operation === "sum" || !selected.length;
+}
+
 function cachedResults(
   tree: ConditionGroup,
   record: SavedRoleRecord,
@@ -650,11 +737,14 @@ function cachedResults(
     ) ||
     previous.sourceHash !== analysisDataHash(record) ||
     !previous.priceContext ||
+    !Object.hasOwn(previous.priceContext, "bare") ||
     previous.priceContext.asking !== prices.asking ||
-    previous.priceContext.bare !== prices.bare ||
     !Array.isArray(previous.results)
   )
     return results;
+  const revalued = previous.priceContext.bare !== prices.bare;
+  if (revalued && previous.engineVersion !== DIRECT_CONDITION_VERSION) return results;
+  let inventory: ReturnType<typeof conditionSourceInventory> | undefined;
   const stored = new Map<string, ConditionResult>();
   for (const entry of previous.results) {
     if (!entry || typeof entry.id !== "string" || stored.has(entry.id)) return results;
@@ -678,6 +768,11 @@ function cachedResults(
         record,
         prices,
       );
+      if (
+        revalued &&
+        !verifiedInventoryComparison(normalized, (inventory ??= conditionSourceInventory(record)))
+      )
+        continue;
       if (previous.engineVersion !== DIRECT_CONDITION_VERSION && normalized.matched === null)
         continue;
       if (

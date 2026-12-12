@@ -154,15 +154,120 @@ describe("逐商品逐条条件输入与协议", () => {
       comparison: { operator: "gte", target: 2 },
     };
     const complete = validateDirectConditionResults([output], conditions, record, prices);
+    const newPrice = { ...prices, bare: 1234 };
+    expect(hasCurrentDirectReview(conditions, record, newPrice, complete)).toBe(true);
+    expect(hasCurrentDirectReview(conditions, record, { ...prices, asking: 1234 }, complete)).toBe(
+      false,
+    );
+    expect(evaluateDirectConditions(conditions, record, newPrice, complete).priceContext).toEqual(
+      newPrice,
+    );
     complete.engineVersion = "ai-per-condition-v4";
+    expect(hasCurrentDirectReview(conditions, record, newPrice, complete)).toBe(false);
     expect(hasCurrentDirectReview(conditions, record, prices, complete)).toBe(true);
     output.observations.pop();
     output.calculation!.inputs.pop();
     output.calculation!.result = 5;
     const partial = validateDirectConditionResults([output], conditions, record, prices);
+    expect(hasCurrentDirectReview(conditions, record, newPrice, partial)).toBe(false);
     expect(hasCurrentDirectReview(conditions, record, prices, partial)).toBe(true);
     partial.engineVersion = "ai-per-condition-v4";
     expect(hasCurrentDirectReview(conditions, record, prices, partial)).toBe(false);
+  });
+
+  it("召唤兽页顶层的拆卖预览不能作为库存计件，明确询问预览仍可引用", () => {
+    const record = fixture();
+    const index = record.detail!.tabs.length;
+    record.detail!.tabs.push({
+      name: "召唤兽/孩子",
+      text: "拆卖召唤兽 召唤兽(0/10) 无",
+      fields: [],
+      tables: [],
+      elements: [],
+      tooltips: [],
+      pets: [],
+      petCount: 0,
+      items: [{ name: "七星宝甲", index: 0, kind: "equipment", location: "RolePetEquips" }],
+    });
+    const output: DirectConditionOutput = {
+      ...proof("装备数量大于等于1"),
+      observations: [
+        {
+          path: `/detail/tabs/${index}/items/0/name`,
+          quote: "七星宝甲",
+          label: "宝宝装备",
+          numericValue: null,
+        },
+      ],
+      calculation: { operation: "count", inputs: [0], result: 1 },
+      comparison: { operator: "gte", target: 1 },
+    };
+    const validate = () =>
+      validateDirectConditionResults([output], tree(output.sourceText), record, prices);
+    expect(validate).toThrow("顶层items是预览");
+    record.detail!.tabs[index].name = "召唤兽/孩子 / 孩子1";
+    expect(validate).toThrow("孩子子页也不计入装备数量");
+    output.sourceText = "拆卖预览的装备数量大于等于1";
+    expect(validate().results[0].matched).toBe(true);
+  });
+
+  it("仅裸号估值改变时，逐件复核完整宝石合计，不沿用筛选子集或重复路径", () => {
+    const record = fixture();
+    const ti = record.detail!.tabs.length - 1;
+    const items = record.detail!.tabs[ti].items!;
+    for (const item of items) item.category = "人物装备 · 武器";
+    const output: DirectConditionOutput = {
+      ...proof("总宝石数量大于等于25"),
+      observations: items.map((item, i) => ({
+        path: `/detail/tabs/${ti}/items/${i}/description`,
+        quote: item.description!,
+        numericValue: Number(item.description!.split(" ")[1]),
+        label: "宝石段数",
+      })),
+      calculation: { operation: "sum", inputs: [0, 1, 2, 3, 4, 5], result: 30 },
+      comparison: { operator: "gte", target: 25 },
+    };
+    const rechecked = () => {
+      const conditions = tree(output.sourceText);
+      const review = validateDirectConditionResults([output], conditions, record, prices);
+      return hasCurrentDirectReview(conditions, record, { ...prices, bare: 900 }, review);
+    };
+    expect(rechecked()).toBe(true);
+    output.sourceText = "限背包总宝石数量大于等于25";
+    expect(rechecked()).toBe(false);
+    output.sourceText = "总宝石数量大于等于25";
+    output.observations[5] = output.observations[4];
+    expect(rechecked).toThrow("宝石段数引用重复");
+  });
+
+  it("总宝石数量须在算式中列出确认的0段装备，限穿戴等自定义条件仍可只选部分", () => {
+    const record = fixture();
+    const ti = record.detail!.tabs.length - 1;
+    const items = record.detail!.tabs[ti].items!.slice(0, 2);
+    record.detail!.tabs[ti].items = items;
+    for (const item of items) item.category = "人物装备 · 武器";
+    items[1].description = "等级 80 伤害 150 耐久 300";
+    const output: DirectConditionOutput = {
+      ...proof("总宝石数量大于等于7"),
+      observations: items.map((item, i) => ({
+        path: `/detail/tabs/${ti}/items/${i}/description`,
+        quote: item.description!,
+        numericValue: i ? 0 : 7,
+        label: i ? "未镶嵌宝石（按0段）" : "宝石段数",
+      })),
+      calculation: { operation: "sum", inputs: [0], result: 7 },
+      comparison: { operator: "gte", target: 7 },
+    };
+    const validate = () =>
+      validateDirectConditionResults([output], tree(output.sourceText), record, prices);
+    expect(validate).toThrow("宝石合计遗漏人物装备1");
+    output.calculation!.inputs.push(1);
+    expect(validate().results[0].matched).toBe(true);
+    output.calculation!.inputs.pop();
+    output.observations.pop();
+    expect(validate).toThrow("含0段");
+    output.sourceText = "限穿戴总宝石数量大于等于7";
+    expect(validate().results[0].matched).toBe(true);
   });
 
   it("以原始类别核对装备标签，但用户仍可单独统计神器", () => {

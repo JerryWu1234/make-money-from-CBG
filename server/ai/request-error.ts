@@ -1,5 +1,6 @@
 export type AiRequestIssue = {
   kind: "rate_limit" | "quota";
+  capacity?: boolean;
   message: string;
   retryAfterMs?: number;
 };
@@ -9,6 +10,7 @@ export function aiRequestIssue(error: unknown): AiRequestIssue | null {
   const value = error as {
     status?: number;
     kind?: AiRequestIssue["kind"];
+    capacity?: boolean;
     code?: string;
     type?: string;
     error?: { code?: string; type?: string; message?: string };
@@ -26,7 +28,10 @@ export function aiRequestIssue(error: unknown): AiRequestIssue | null {
       kind: "quota",
       message: "AI 服务使用额度已达上限，请检查账号用量及恢复时间后继续；已完成结果保留。",
     };
+  const capacity =
+    value?.capacity === true || /\bselected model is (?:currently )?at capacity\b/i.test(text);
   if (
+    !capacity &&
     value?.kind !== "rate_limit" &&
     value?.status !== 429 &&
     !/\b429\b|rate[ _-]?limit|too many requests|限流/i.test(text)
@@ -42,9 +47,12 @@ export function aiRequestIssue(error: unknown): AiRequestIssue | null {
   const retryAfterMs = value?.retryAfterMs ?? delay;
   return {
     kind: "rate_limit",
-    message: /exceeded retry limit/i.test(message)
-      ? "AI 服务请求受限（HTTP 429 / 限流），上游已用完本次重试次数；请等待冷却后继续，若持续受限请检查账号用量。"
-      : "AI 服务请求受限（HTTP 429 / 限流）；请等待冷却后继续，若持续受限请检查账号用量。",
+    ...(capacity ? { capacity: true } : {}),
+    message: capacity
+      ? "AI 服务限流（所选模型暂时满载），请等待冷却后继续，已完成结果保留。"
+      : /exceeded retry limit/i.test(message)
+        ? "AI 服务请求受限（HTTP 429 / 限流），上游已用完本次重试次数；请等待冷却后继续，若持续受限请检查账号用量。"
+        : "AI 服务请求受限（HTTP 429 / 限流）；请等待冷却后继续，若持续受限请检查账号用量。",
     ...(Number.isFinite(retryAfterMs) && retryAfterMs >= 0 ? { retryAfterMs } : {}),
   };
 }
